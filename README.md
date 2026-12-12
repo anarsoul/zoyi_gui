@@ -130,11 +130,18 @@ then pick **Wireless...** from the port dropdown (or **... → Connect wireless.
 - **Bluetooth LE (direct, Nordic UART):** scans for nearby OpenOSC modules and connects
   directly over BLE without a Python bridge (Windows 10+, macOS 12+, Linux with BlueZ;
   not available on the Windows 7 build). The first time, pair with the 6-digit **BLE PIN**
-  shown on the meter: macOS and Linux ask for it when connecting; on Windows pair the meter
+  shown on the meter: macOS asks for it when connecting; on Windows pair the meter
   first in **Settings → Bluetooth & devices** (the dialog's **Bluetooth Settings...** button
-  opens it). Tested on Windows and macOS with a real module (macOS asks once for
-  Bluetooth access: allow it); on Linux it is experimental: it builds, but nobody has
-  tried it on a meter yet.
+  opens it). Tested with a real module on Windows, macOS (it asks once for Bluetooth
+  access: allow it) and Linux. On Linux, pair the meter first: GNOME's Bluetooth settings
+  can't enter the PIN, so use `blueman-manager` or `bluetoothctl`:
+
+      agent KeyboardDisplay
+      default-agent
+      scan on
+      pair <MAC>
+      trust <MAC>
+      connect <MAC>
 
 Recent wireless targets are saved in the port dropdown for one-click reconnect. On a
 wireless link, switching between Scope, DMM and Generator keeps the session open without
