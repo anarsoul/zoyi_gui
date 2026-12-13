@@ -11,11 +11,13 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPushButton>
+#include <QSettings>
 #include <QSignalBlocker>
 #include <QStandardPaths>
 #include <QTimer>
 #include <QVBoxLayout>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 
@@ -68,20 +70,33 @@ QString siText(double v, QString *prefix)
 
 } // namespace
 
-// Rolling trend of the primary reading, autoscaled, newest on the right.
+// Trend of the primary reading over a chosen time window, autoscaled, newest on the right.
+// Readings are kept for the longest window; columns with several readings draw their min..max.
 class DmmTrend : public QWidget {
 public:
+    static constexpr qint64 kKeepMs = 24LL * 3600 * 1000;
     explicit DmmTrend(QWidget *parent) : QWidget(parent) { setMinimumHeight(140); }
     void push(double v)
     {
-        m_pts.append(v);
-        if (m_pts.size() > 600)
-            m_pts.remove(0, m_pts.size() - 600);
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        m_t.append(now);
+        m_v.append(v);
+        if (now - m_t.first() > kKeepMs + 60000) { // prune in batches
+            const int n = int(std::lower_bound(m_t.cbegin(), m_t.cend(), now - kKeepMs) - m_t.cbegin());
+            m_t.remove(0, n);
+            m_v.remove(0, n);
+        }
         update();
     }
     void clear()
     {
-        m_pts.clear();
+        m_t.clear();
+        m_v.clear();
+        update();
+    }
+    void setWindowMs(qint64 ms)
+    {
+        m_windowMs = ms;
         update();
     }
 
@@ -93,12 +108,21 @@ protected:
         p.setPen(QColor(QStringLiteral("#1e293b")));
         for (int i = 1; i < 4; ++i)
             p.drawLine(0, height() * i / 4, width(), height() * i / 4);
+        const qint64 end = QDateTime::currentMSecsSinceEpoch(), begin = end - m_windowMs;
+        const int first = int(std::lower_bound(m_t.cbegin(), m_t.cend(), begin) - m_t.cbegin());
+        const int n = m_t.size();
+        const int w = std::max(1, width() - 1);
+        p.setPen(QColor(QStringLiteral("#94a3b8")));
+        p.drawText(QRect(0, 0, width() - 4, height() - 4), Qt::AlignRight | Qt::AlignBottom,
+                   QStringLiteral("-%1 .. now").arg(spanText(m_windowMs)));
         double lo = std::numeric_limits<double>::infinity(), hi = -lo;
-        for (double v : m_pts)
+        for (int i = first; i < n; ++i) {
+            const double v = m_v.at(i);
             if (std::isfinite(v)) {
                 lo = std::min(lo, v);
                 hi = std::max(hi, v);
             }
+        }
         if (!(hi >= lo))
             return;
         if (hi - lo < 1e-12) {
@@ -108,26 +132,63 @@ protected:
         const double pad = (hi - lo) * 0.08;
         lo -= pad;
         hi += pad;
-        QPainterPath path;
-        bool pen = false;
-        const int n = m_pts.size();
-        for (int i = 0; i < n; ++i) {
-            const double v = m_pts.at(i);
-            if (!std::isfinite(v)) {
-                pen = false;
-                continue;
-            }
-            const double x = width() - 1 - (n - 1 - i) * (width() - 1) / 599.0;
-            const double y = (hi - v) / (hi - lo) * (height() - 1);
-            if (pen)
-                path.lineTo(x, y);
-            else
-                path.moveTo(x, y);
-            pen = true;
-        }
+        const auto xOf = [&](qint64 t) { return double(t - begin) * w / double(m_windowMs); };
+        const auto yOf = [&](double v) { return (hi - v) / (hi - lo) * (height() - 1); };
         p.setRenderHint(QPainter::Antialiasing, true);
-        p.setPen(QPen(QColor(QStringLiteral("#facc15")), 1.5));
-        p.drawPath(path);
+        const QColor ink(QStringLiteral("#facc15"));
+        if (n - first > w) {
+            // Dense: one min..max segment per column, joined to the next column.
+            QVector<double> cmin(w + 1, std::numeric_limits<double>::infinity()), cmax(w + 1, -cmin.at(0));
+            for (int i = first; i < n; ++i) {
+                const double v = m_v.at(i);
+                if (!std::isfinite(v))
+                    continue;
+                const int c = std::clamp(int(xOf(m_t.at(i))), 0, w);
+                cmin[c] = std::min(cmin.at(c), v);
+                cmax[c] = std::max(cmax.at(c), v);
+            }
+            p.setPen(QPen(ink, 1.0));
+            int last = -2;
+            for (int c = 0; c <= w; ++c) {
+                if (!(cmax.at(c) >= cmin.at(c)))
+                    continue;
+                const double y0 = yOf(cmax.at(c)), y1 = yOf(cmin.at(c));
+                if (last == c - 1)
+                    p.drawLine(QPointF(last, yOf((cmin.at(last) + cmax.at(last)) / 2)),
+                               QPointF(c, (y0 + y1) / 2));
+                p.drawLine(QPointF(c, y0), QPointF(c, std::max(y1, y0 + 1)));
+                last = c;
+            }
+        } else {
+            // Sparse: a line through the readings, broken at gaps and at missing readings.
+            const qint64 gapMs = std::max<qint64>(30000, 3 * m_windowMs / w);
+            QPainterPath path;
+            QVector<QPointF> alone; // a reading with no neighbour to join is drawn as a dot
+            bool pen = false;
+            for (int i = first; i < n; ++i) {
+                const double v = m_v.at(i);
+                if (!std::isfinite(v) || (i > first && m_t.at(i) - m_t.at(i - 1) > gapMs))
+                    pen = false;
+                if (!std::isfinite(v))
+                    continue;
+                const QPointF pt(xOf(m_t.at(i)), yOf(v));
+                const bool joins = i + 1 < n && std::isfinite(m_v.at(i + 1)) && m_t.at(i + 1) - m_t.at(i) <= gapMs;
+                if (pen)
+                    path.lineTo(pt);
+                else if (joins)
+                    path.moveTo(pt);
+                else
+                    alone << pt;
+                pen = true;
+            }
+            p.setPen(QPen(ink, 1.5));
+            p.drawPath(path);
+            p.setPen(Qt::NoPen);
+            p.setBrush(ink);
+            for (const QPointF &pt : alone)
+                p.drawEllipse(pt, 2.0, 2.0);
+            p.setBrush(Qt::NoBrush);
+        }
         p.setPen(QColor(QStringLiteral("#94a3b8")));
         QString pre;
         const QString hiT = siText(hi, &pre) + QLatin1Char(' ') + pre;
@@ -137,7 +198,18 @@ protected:
     }
 
 private:
-    QVector<double> m_pts;
+    static QString spanText(qint64 ms)
+    {
+        const qint64 s = ms / 1000;
+        if (s < 60)
+            return QStringLiteral("%1 s").arg(s);
+        if (s < 3600)
+            return s % 60 ? QStringLiteral("%1 min").arg(s / 60.0, 0, 'f', 1) : QStringLiteral("%1 min").arg(s / 60);
+        return QStringLiteral("%1 h").arg(s / 3600);
+    }
+    QVector<qint64> m_t;
+    QVector<double> m_v;
+    qint64 m_windowMs = 5LL * 60 * 1000;
 };
 
 DmmPanel::DmmPanel(QWidget *parent)
@@ -261,8 +333,27 @@ DmmPanel::DmmPanel(QWidget *parent)
     m_stats->setTextFormat(Qt::RichText);
     root->addWidget(m_stats);
 
+    auto *trendRow = new QHBoxLayout;
+    trendRow->addWidget(new QLabel(tr("Trend window"), this));
+    auto *window = new QComboBox(this);
+    window->setToolTip(tr("Time shown by the trend graph. Readings are kept for 24 h while the DMM panel is open"));
+    for (const int sec : {60, 150, 300, 900, 1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600, 24 * 3600})
+        window->addItem(sec < 3600 ? (sec % 60 ? tr("%1 min").arg(sec / 60.0, 0, 'f', 1) : tr("%1 min").arg(sec / 60))
+                                   : tr("%1 h").arg(sec / 3600),
+                        sec);
+    trendRow->addWidget(window);
+    trendRow->addStretch(1);
+    root->addLayout(trendRow);
     m_trend = new DmmTrend(this);
     root->addWidget(m_trend, 1);
+    const int saved = QSettings().value(QStringLiteral("dmm/trendWindowS"), 300).toInt();
+    window->setCurrentIndex(std::max(0, window->findData(saved)));
+    m_trend->setWindowMs(qint64(window->currentData().toInt()) * 1000);
+    connect(window, QOverload<int>::of(&QComboBox::activated), this, [this, window](int) {
+        const int sec = window->currentData().toInt();
+        QSettings().setValue(QStringLiteral("dmm/trendWindowS"), sec);
+        m_trend->setWindowMs(qint64(sec) * 1000);
+    });
 
     m_timer = new QTimer(this);
     m_timer->setInterval(250);

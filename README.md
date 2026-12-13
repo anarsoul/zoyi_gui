@@ -31,7 +31,8 @@ round trips per frame.
 - A measurement bar (frequency, period, Vpp, RMS and so on) and time/voltage
   cursors.
 - Multimeter and signal generator pages that switch in when the meter is in
-  DMM or GEN mode.
+  DMM or GEN mode. The multimeter page graphs the reading over a chosen
+  **Trend window** (1 min to 24 h; readings are kept while the page is open).
 - Screenshots of the meter's own display (Ctrl+P), saved and copied to the
   clipboard.
 - CSV export of the frame on screen (Ctrl+S) or of the whole record.
