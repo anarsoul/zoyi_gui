@@ -90,6 +90,10 @@ Ready-made builds for Windows, macOS and Linux are on the
   Ubuntu 24.04's Qt and needs glibc 2.39 or later (Ubuntu 24.04, Debian 13 /
   Raspberry Pi OS Trixie, or newer). It does not run on 32-bit Raspberry Pi OS
   or Debian 12 / Bookworm. The permissions and FUSE instructions above also apply.
+- **Android:** an experimental native port by neilthomas147, kept in its own fork, for a
+  phone or tablet connected to the meter over USB-C. There are no ready-made builds here:
+  see its [source and build instructions](https://github.com/neilthomas147/zoyi_gui/tree/android/android),
+  and report Android problems in [that fork's issues](https://github.com/neilthomas147/zoyi_gui/issues).
 
 ## Using it
 
