@@ -24,6 +24,13 @@ bool isSlowQueryCmd(const QString &cmd)
            || cmd.startsWith(QLatin1String("WAV:ENV"), Qt::CaseInsensitive);
 }
 
+// Answered once the meter's running operation (Autoscale) ends.
+constexpr int kOperationWaitMs = 120000;
+bool isOperationWait(const QString &cmd)
+{
+    return cmd == QLatin1String("*OPC?");
+}
+
 } // namespace
 
 bool ScpiClient::isBleTarget(const QString &target)
@@ -278,7 +285,7 @@ bool ScpiClient::isConnecting() const
 bool ScpiClient::hasSlowQueryInFlight() const
 {
     for (const Task &t : m_inflight)
-        if (isSlowQueryCmd(t.cmd))
+        if (isSlowQueryCmd(t.cmd) || isOperationWait(t.cmd))
             return true;
     return false;
 }
@@ -300,6 +307,8 @@ int ScpiClient::silentLimitMs() const
 
 int ScpiClient::taskTimeoutMs(const Task &t) const
 {
+    if (isOperationWait(t.cmd))
+        return kOperationWaitMs;
     if (isSlowQueryCmd(t.cmd))
         return m_timeoutMs + m_recordWaitMs;
     return m_timeoutMs;

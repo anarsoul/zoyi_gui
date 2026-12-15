@@ -122,6 +122,7 @@ public slots:
     // Scope chrome.
     void runStop(bool run); // RUN / STOP
     void arm();             // SING: one capture, then the meter holds
+    void autoscale();       // AUT, the pump paused until it ends
     void center();          // TIM:OFFS 0 (trigger point to screen center)
     // Running: look at another part of the record without moving the
     // trigger. s = screen center shift from the device screen, seconds.
@@ -172,6 +173,7 @@ private:
         SCap,               // capability probe answer (ch = probe index)
         SRollN,             // Record count (POIN 0 PRE?) of a roll cycle
         SRollScal,          // TIM:SCAL? barrier after a timebase step while rolling
+        SAuto,              // *OPC? answer after AUT: Autoscale ended
         SUser               // Request() answer (ch = tag), any gen
     };
     // The meter rolls when ACQ:ROLL is on, TIM:SCAL >= 200 ms/div and

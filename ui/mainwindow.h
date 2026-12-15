@@ -40,6 +40,7 @@ signals:
     void wantQuery(const QString &cmd, qint64 cookie);
     void wantRunStop(bool run);
     void wantArm();
+    void wantAutoscale();
     void wantRequest(int tag, const QString &cmd, bool raw); // FramePump::request
     void wantLatestRequest(int tag, const QString &cmd, bool raw, const QString &key); // ... requestLatest
     void wantSet(const QString &cmd);                       // FramePump::sendCommand

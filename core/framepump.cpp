@@ -602,6 +602,9 @@ void FramePump::onText(qint64 cookieV, const QString &cmd, const QString &answer
             m_setupMask |= 2;
             m_refreshMask |= 2;
         }
+    } else if (step == SAuto) {
+        if (!m_idle)
+            resyncSetup(); // new V/div, timebase, trigger and record
     } else if (step == RStat || step == SRun) {
         onStatus(answer.trimmed(), step == SRun);
     } else if (step == KSeq) {
@@ -1804,6 +1807,26 @@ void FramePump::arm()
     m_client->submit(QStringLiteral("SING"), 0, false, false, false, QString(), true);
     m_client->submit(QStringLiteral("TRIG:STAT?"), cookie(SRun, 0), true, false, true,
                      QString(), true);
+}
+
+// Autoscale needs every record free at each step: a frame read during it makes the meter give up (#26).
+// *OPC? answers when it ends, and the UI lane holds the pump's reads behind it.
+void FramePump::autoscale()
+{
+    if (!m_active || !m_client)
+        return;
+    const bool held = m_idle; // the idle poll notices the meter running again
+    if (!held) {
+        ++m_gen;
+        dropRecord();
+        m_retry.stop();
+        m_pace.stop();
+        m_setupRetry.stop();
+    }
+    m_client->submit(QStringLiteral("AUT"), 0, false, false, false, QString(), true);
+    m_client->submit(QStringLiteral("*OPC?"), cookie(SAuto, 0), true, false, true, QString(), true);
+    if (!held)
+        m_watchdog.start(130000); // past the client's own *OPC? timeout
 }
 
 void FramePump::center()

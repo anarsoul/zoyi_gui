@@ -121,7 +121,7 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
     m_autoscale = new QPushButton(tr("Autoscale"), topbar);
     m_autoscale->setToolTip(tr("Let the meter pick V/div, timebase and trigger"));
     connect(m_autoscale, &QPushButton::clicked, this,
-            [this] { emit wantSet(QStringLiteral("AUT")); });
+            [this] { emit wantAutoscale(); });
     for (QPushButton *b : {m_force, m_autoscale})
         tlay->addWidget(b);
     // Three-dots menu: Screenshot, Remote, Save, Device, Auto-reconnect.
@@ -445,6 +445,7 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
     connect(m_pump, &FramePump::status, this, &MainWindow::onAcqStatus);
     connect(this, &MainWindow::wantRunStop, m_pump, &FramePump::runStop);
     connect(this, &MainWindow::wantArm, m_pump, &FramePump::arm);
+    connect(this, &MainWindow::wantAutoscale, m_pump, &FramePump::autoscale);
     connect(m_view, &WaveView::centerRequested, m_pump, &FramePump::center);
     connect(m_pump, &FramePump::info, this, &MainWindow::onTraffic);
     // One-off requests and sets from the UI (screenshot, remote, ...).
