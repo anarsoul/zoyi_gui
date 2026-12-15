@@ -186,7 +186,8 @@ void FramePump::start()
     // later SYST:ERR? check does not report them against a user command.
     m_state = DeviceState{};
     m_caps = DeviceCaps{};
-    m_capGot = 0;
+    m_capSeen = false;
+    m_capAsks = 0;
     m_pollIdx = 0;
     m_noTrigMode = m_noTrigNrej = false;
     m_perfWarned = false;
@@ -199,11 +200,7 @@ void FramePump::start()
     for (int i = 0; i < DeviceState::kPollCount; ++i)
         if (pollServed(i))
             submitPoll(i, SPoll, false);
-    static const char *const kCaps[] = {"WAV:POIN?", "SYST:STAL?", "SYST:BOOT?",
-                                        "SYST:CAP?", "WAV:POIN:MODE?", "WAV:FRAM?",
-                                        "WAV:ENV? 100", "WAV:MEAS?"};
-    for (int i = 0; i < 5; ++i)
-        m_client->submit(QLatin1String(kCaps[i]), cookie(SCap, i), true, false, true);
+    askCaps();
     const int pts = effectivePoints();
     emit info(QStringLiteral(". pump start (%1 pts/ch cap)")
                   .arg(pts > 0 ? QString::number(pts)
@@ -211,6 +208,17 @@ void FramePump::start()
     // CHAN*:DISP? follows SYST:CAP?: slow timebases must not block it behind 20 s probes.
     m_setupRetry.setInterval(wireless() ? 5000 : 2000);
     m_setupRetry.start(); // Recover if startup resync drops CHAN*:DISP?
+}
+
+// The answer to SYST:CAP? sends the rest: the probes of a meter without it, and CHAN<n>:DISP?.
+void FramePump::askCaps()
+{
+    static const char *const kCaps[] = {"WAV:POIN?", "SYST:STAL?", "SYST:BOOT?", "SYST:CAP?",
+                                        "WAV:POIN:MODE?"};
+    ++m_capAsks;
+    m_capGot = 0;
+    for (int i = 0; i < 5; ++i)
+        m_client->submit(QLatin1String(kCaps[i]), cookie(SCap, i), true, false, true);
 }
 
 void FramePump::stop()
@@ -542,6 +550,7 @@ void FramePump::onText(qint64 cookieV, const QString &cmd, const QString &answer
         if (ch >= 0 && ch < 8 && flags[ch])
             *flags[ch] = have;
         if (ch == 3) {
+            m_capSeen = true;
             m_caps.parseCap(answer);
             if (m_caps.cap) {
                 // SYST:CAP? already reported WAVE/ENV/VIEW/MEAS: skip the slow startup
@@ -2516,6 +2525,15 @@ void FramePump::onResynced()
     ++m_gen; // the dropped requests never answer
     if (m_caps.seqFirst)
         m_sentSeq = m_seq; // it may have been sent and lost: not asked for as a block again
+    if (!m_capSeen && m_capAsks < 3 && m_client) {
+        m_client->dropPumpWork();
+        askCaps(); // before the setup, which depends on them
+        m_dispGot = 0;
+        m_setupMask = 0;
+        dropRecord();
+        m_setupRetry.start();
+        return;
+    }
     // Drop stale pump queries queued during resync (e.g. from onWatchdog) and re-read
     // sample rate, memory depth and TIM:SCAL? before kicking the next slow frame query.
     if (m_client) {

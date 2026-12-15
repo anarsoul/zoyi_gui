@@ -334,6 +334,9 @@ private:
     DeviceState m_state;
     DeviceCaps m_caps;
     int m_capGot = 0;
+    bool m_capSeen = false; // SYST:CAP? was answered
+    int m_capAsks = 0;
+    void askCaps();
     int m_pollIdx = 0;
     bool m_noTrigMode = false; // TRIG:MODE? answered NAN: not polled again
     bool m_noTrigNrej = false; // the same for TRIG:EDGE:NREJ?
