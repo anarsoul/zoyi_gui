@@ -25,7 +25,8 @@ class QPainter;
 // draws any newly stored frame and repaints, so the CRT emulation runs at
 // a fixed 60 f/s wall-clock rate no matter how fast frames arrive (the
 // phosphor retains ~40% per 16.67 ms of elapsed time; at 30 f/s input it
-// simply decays twice between frames). setFrame() only stores the latest
+// simply decays twice between frames; 1 s, 5 s and infinite persistence
+// are in the context menu). setFrame() only stores the latest
 // frame (latest-frame-wins: a slow paint never builds a queue).
 //
 // Two trace layers (fixed 2026-11-19): m_live holds the newest frame at
@@ -188,6 +189,9 @@ private:
     bool m_persist = true;    // intensity fade (phosphor decay)
     // Extras, all persisted (trace/*).
     bool m_infinite = false;  // infinite persistence: ghosts never decay
+    int m_persistSecs = 0;    // 1 or 5: ghosts are gone after that long; 0: the quick fade, 0.1 s
+    bool fadeGhosts();        // for m_persistSecs; true when a step was done
+    bool m_ghostsLeft = false; // m_phosphor may hold a ghost (set on a stamp, cleared by fadeGhosts)
     int m_avgN = 1;           // PC-side running average over n frames (1 = off)
     // Samples: 0 follow the meter, 1 Peak, 2 HD mean, 3 Auto. Dense traces only (#23).
     int m_samples = 0;

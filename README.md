@@ -22,7 +22,8 @@ round trips per frame.
 ## What it does
 
 - Live waveforms from both channels, drawn with sin(x)/x interpolation or as
-  plain lines, with optional persistence and an XY mode.
+  plain lines, with optional persistence (0.1 s, 1 s, 5 s or infinite: right-click
+  the plot, **Intensity fade**) and an XY mode.
 - An overview strip under the plot showing the whole capture buffer, with a box
   marking what is on screen. Drag or scroll to move around in the record.
 - Timebase, V/div, offset and trigger controls that change the meter directly,
