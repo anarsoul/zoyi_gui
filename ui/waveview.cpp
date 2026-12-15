@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 namespace {
@@ -146,6 +147,9 @@ WaveView::WaveView(QWidget *parent)
     m_renderSinc = s.value(QStringLiteral("trace/sinc"), true).toBool();
     m_persist = s.value(QStringLiteral("trace/persist"), true).toBool();
     m_infinite = s.value(QStringLiteral("trace/infinite"), false).toBool();
+    m_persistSecs = s.value(QStringLiteral("trace/persistSecs"), 0).toInt();
+    if (m_persistSecs != 1 && m_persistSecs != 5)
+        m_persistSecs = 0;
     m_avgN = qBound(1, s.value(QStringLiteral("trace/average"), 1).toInt(), 64);
     m_xy = s.value(QStringLiteral("trace/xy"), false).toBool();
     m_samples = qBound(0, s.value(QStringLiteral("trace/samples"), 0).toInt(), 3);
@@ -156,10 +160,25 @@ WaveView::WaveView(QWidget *parent)
         QAction *sinc = m.addAction(tr("Sinc interpolation (sin x/x)"));
         QAction *line = m.addAction(tr("Line"));
         m.addSeparator();
-        QAction *fade = m.addAction(tr("Intensity fade (persistence)"));
-        QAction *inf = m.addAction(tr("Infinite persistence"));
-        QAction *clr = m.addAction(tr("Clear persistence"));
-        m.addSeparator();
+        QMenu *fade = m.addMenu(tr("Intensity fade (persistence)"));
+        // How long: -1 off, 0 the quick fade of 0.1 s, 1 and 5 s, kForever.
+        constexpr int kForever = 1000;
+        const int fadeNow = !m_persist ? -1 : m_infinite ? kForever : m_persistSecs;
+        QList<QAction *> fadeActs;
+        auto *fgrp = new QActionGroup(&m);
+        for (int secs : {-1, 0, 1, 5, kForever}) {
+            QAction *a = fade->addAction(secs < 0           ? tr("Off")
+                                         : secs == 0        ? tr("0.1 s") // kRetainPerTick: 0.4 % are left by then
+                                         : secs == kForever ? tr("Infinite")
+                                                            : tr("%1 s").arg(secs));
+            a->setCheckable(true);
+            a->setChecked(secs == fadeNow);
+            a->setData(secs);
+            fgrp->addAction(a);
+            fadeActs << a;
+        }
+        fade->addSeparator();
+        QAction *clr = fade->addAction(tr("Clear"));
         QMenu *avg = m.addMenu(tr("Average (PC)"));
         QList<QAction *> avgActs;
         auto *agrp = new QActionGroup(&m);
@@ -194,13 +213,9 @@ WaveView::WaveView(QWidget *parent)
         QAction *clean = m.addAction(tr("Clean view (F11)"));
         sinc->setCheckable(true);
         line->setCheckable(true);
-        fade->setCheckable(true);
-        inf->setCheckable(true);
         xy->setCheckable(true);
         sinc->setChecked(m_renderSinc);
         line->setChecked(!m_renderSinc);
-        fade->setChecked(m_persist);
-        inf->setChecked(m_infinite);
         xy->setChecked(m_xy);
         xy->setEnabled(m_xyAllowed);
         if (!m_xyAllowed)
@@ -218,12 +233,16 @@ WaveView::WaveView(QWidget *parent)
         } else if (picked == clr) {
             if (!m_phosphor.isNull())
                 m_phosphor.fill(Qt::transparent);
-        } else if (picked == inf) {
-            m_infinite = inf->isChecked();
-            if (m_infinite)
-                m_persist = true;
-            s3.setValue(QStringLiteral("trace/infinite"), m_infinite);
+        } else if (fadeActs.contains(picked)) {
+            const int secs = picked->data().toInt();
+            m_persist = secs >= 0;
+            m_infinite = secs == kForever;
+            m_persistSecs = secs > 0 && !m_infinite ? secs : 0;
             s3.setValue(QStringLiteral("trace/persist"), m_persist);
+            s3.setValue(QStringLiteral("trace/infinite"), m_infinite);
+            s3.setValue(QStringLiteral("trace/persistSecs"), m_persistSecs);
+            if (!m_persist && !m_phosphor.isNull())
+                m_phosphor.fill(Qt::transparent);
         } else if (picked == xy) {
             m_xy = xy->isChecked();
             s3.setValue(QStringLiteral("trace/xy"), m_xy);
@@ -238,15 +257,6 @@ WaveView::WaveView(QWidget *parent)
             for (auto &a : m_avgAcc)
                 a.clear();
             s3.setValue(QStringLiteral("trace/average"), m_avgN);
-        } else if (picked == fade) {
-            m_persist = fade->isChecked();
-            if (!m_persist)
-                m_infinite = false;
-            QSettings s2;
-            s2.setValue(QStringLiteral("trace/persist"), m_persist);
-            s2.setValue(QStringLiteral("trace/infinite"), m_infinite);
-            if (!m_persist && !m_phosphor.isNull())
-                m_phosphor.fill(Qt::transparent);
         } else {
             m_renderSinc = picked == sinc;
             QSettings s2;
@@ -693,6 +703,62 @@ bool WaveView::trigTagAt(const QPoint &pos) const
     return pos.y() >= ty - 10.0 && pos.y() <= ty + 20.0;
 }
 
+bool WaveView::fadeGhosts()
+{
+    if (!m_ghostsLeft) {
+        m_decayClock.restart(); // nothing to fade: the next ghost starts from now
+        return false;
+    }
+    // About 30 steps for 1 s, 50 for 5 s. QPainter rounds to the nearest of 255, so a slow fade
+    // stops half way and leaves the ghosts there for good; rounded down, every step takes at least 1
+    // off, and the fade goes on until the last ghost is gone.
+    const qint64 el = m_decayClock.elapsed();
+    if (el < (m_persistSecs == 1 ? 30 : 95))
+        return false;
+    m_decayClock.restart();
+    // A few % are left after the whole time, and the rounding takes those. The real time is
+    // used: the 16 ms tick seldom ends a step on time.
+    const double left = m_persistSecs == 1 ? 0.02 : 0.035;
+    const quint64 keep = quint64(256.0 * std::pow(left, double(el) / (1000.0 * m_persistSecs)));
+    QImage img = m_phosphor.toImage();
+    if (img.format() != QImage::Format_ARGB32_Premultiplied)
+        img = img.convertToFormat(QImage::Format_ARGB32_Premultiplied);
+    m_phosphor = QPixmap(); // not shared: no copy
+    // Four pixels at a time, two channels of each in one multiply: a 4K layer takes about 3 ms when
+    // it is mostly empty (empty blocks are skipped) and 7 ms when it is full. Padding at the row
+    // ends, if any, fades too, which does no harm.
+    constexpr quint64 kLo = 0x00ff00ff00ff00ffULL;
+    auto fade2 = [keep](quint64 v) {
+        return ((((v >> 8) & kLo) * keep) & ~kLo) | ((((v & kLo) * keep) >> 8) & kLo);
+    };
+    uchar *d = img.bits();
+    const qsizetype n = img.sizeInBytes();
+    quint64 any = 0;
+    qsizetype i = 0;
+    for (; i + 16 <= n; i += 16) {
+        quint64 a, b;
+        std::memcpy(&a, d + i, 8);
+        std::memcpy(&b, d + i + 8, 8);
+        if (!(a | b))
+            continue;
+        a = fade2(a);
+        b = fade2(b);
+        std::memcpy(d + i, &a, 8);
+        std::memcpy(d + i + 8, &b, 8);
+        any |= a | b;
+    }
+    for (; i + 4 <= n; i += 4) {
+        quint32 p;
+        std::memcpy(&p, d + i, 4);
+        p = quint32(fade2(p));
+        std::memcpy(d + i, &p, 4);
+        any |= p;
+    }
+    m_ghostsLeft = any != 0;
+    m_phosphor = QPixmap::fromImage(std::move(img));
+    return true;
+}
+
 void WaveView::onRenderTick()
 {
     if (m_devLock && m_devLockSince.elapsed() > 1500)
@@ -719,6 +785,8 @@ void WaveView::onRenderTick()
     // Decay first (a fresh trace keeps its full brightness for one tick).
     if (m_have && m_persist && m_infinite) {
         m_decayClock.restart(); // : infinite persistence, no decay
+    } else if (m_have && m_persist && m_persistSecs && !m_phosphor.isNull()) {
+        repaint = fadeGhosts() || repaint; // until the last ghost is gone
     } else if (m_have && m_persist && !m_phosphor.isNull()) {
         const qint64 dt = m_decayClock.restart();
         if (dt > 1000) {
@@ -754,7 +822,8 @@ void WaveView::onRenderTick()
         repaint = true;
     }
     // The ghosts keep fading for a while after the last new frame (40% per
-    // tick, gone to the eye in about 300 ms). A slow keepalive repaint
+    // tick, gone to the eye in about 300 ms; the 1 s and 5 s fades ask for
+    // their repaints themselves). A slow keepalive repaint
     // covers any overlay change that did not ask for a repaint itself.
     if (m_persist && m_lastFresh.isValid() && m_lastFresh.elapsed() < 400)
         repaint = true;
@@ -780,6 +849,7 @@ void WaveView::renderLive(bool fresh)
     } else if (fresh) {
         QPainter pp(&m_phosphor);
         pp.drawPixmap(0, 0, m_live);
+        m_ghostsLeft = true;
     }
     phosKeySave();
     m_live.fill(Qt::transparent);
