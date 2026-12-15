@@ -301,7 +301,8 @@ void WaveView::setRecord(const WaveFrame &rec)
 
 // : exponential running average, weight 1/n, like a scope's average
 // mode. The accumulator restarts when the sampling changes (count, xinc,
-// xorig, timebase), so a knob turn shows at once.
+// xorig, timebase), so a knob turn shows at once. Where the record start wanders
+// (m_originSlack) a frame is shifted by whole samples onto the accumulator's time grid.
 void WaveView::averageFrame(WaveFrame &f)
 {
     for (int c = 0; c < 2; ++c) {
@@ -313,7 +314,8 @@ void WaveView::averageFrame(WaveFrame &f)
         }
         double *key = m_avgKey[c];
         const bool same = acc.size() == ch.v.size() && key[0] == ch.xinc
-                          && std::abs(key[1] - ch.xorig) <= ch.xinc * 1.5 && key[2] == f.scal;
+                          && std::abs(key[1] - ch.xorig) <= ch.xinc * qMax(1.5, m_originSlack)
+                          && key[2] == f.scal;
         if (!same) {
             acc = ch.v;
             key[0] = ch.xinc;
@@ -324,8 +326,23 @@ void WaveView::averageFrame(WaveFrame &f)
         const float k = 1.0f / float(m_avgN);
         float *a = acc.data();
         const float *v = ch.v.constData();
-        for (int i = 0; i < acc.size(); ++i)
-            a[i] += (v[i] - a[i]) * k;
+        const int n = int(acc.size());
+        const int shift = m_originSlack > 0.0 ? qRound((ch.xorig - key[1]) / ch.xinc) : 0;
+        if (shift != 0) {
+            // Sample i of this frame is sample i + shift of the accumulator. What the accumulator
+            // does not have yet is taken as it is.
+            QVector<float> moved = ch.v;
+            float *m = moved.data();
+            for (int i = qMax(0, -shift); i < qMin(n, n - shift); ++i)
+                m[i] = a[i + shift] + (v[i] - a[i + shift]) * k;
+            acc = moved;
+            key[1] += shift * ch.xinc; // the same grid: the rounding does not add up
+        } else {
+            for (int i = 0; i < n; ++i)
+                a[i] += (v[i] - a[i]) * k;
+        }
+        if (m_originSlack > 0.0)
+            ch.xorig = key[1];
         ch.v = acc;
     }
 }
@@ -557,16 +574,19 @@ void WaveView::clampView()
 
 QList<double> WaveView::spanLadder() const
 {
-    // Absolute 1-2-5 spans matching TIM:SCAL's 10 ns .. 20 s range, that is
-    // 100 ns .. 200 s. the loop ran on to 500 s (50 s/div).
     QList<double> out;
-    for (int e = -7; e <= 2; ++e) {
-        const double base = std::pow(10.0, e);
-        out << base << 2.0 * base;
-        if (e < 2)
-            out << 5.0 * base;
-    }
+    for (const double scal : m_timebases)
+        out << 10.0 * scal;
     return out;
+}
+
+void WaveView::setCaps(const DeviceCaps &caps)
+{
+    m_timebases = caps.timebases();
+    // A trigger without a fixed sample: the record begins a few samples earlier or later each time,
+    // within 16 each way. The traces are drawn by their time from the trigger: the ghosts stay right.
+    m_originSlack = caps.trigFixed ? 33.0 : 0.0;
+    m_offsSteps = caps.offsSteps;
 }
 
 bool WaveView::ensurePhosphor()
@@ -601,7 +621,8 @@ bool WaveView::phosKeyMatches() const
             return false;
         // Keyed on the meter's time base (xorig - tshift): the per-frame
         // sub-sample trigger shift must not clear the ghosts.
-        if (v && (cf.xinc != m_phXinc[c] || cf.xorig - cf.tshift != m_phXorig[c]
+        const double moved = std::abs(cf.xorig - cf.tshift - m_phXorig[c]);
+        if (v && (cf.xinc != m_phXinc[c] || moved > m_originSlack * cf.xinc
                   || cf.yinc != m_phYinc[c] || cf.stride != m_phStride[c]))
             return false;
     }
@@ -1753,7 +1774,7 @@ void WaveView::mouseMoveEvent(QMouseEvent *event)
         if (g.h > 0 && vdiv > 0.0) {
             const double cy = g.y + g.h / 2.0;
             double divs = (cy - event->pos().y()) / (g.h / 8.0);
-            divs = qBound(-4.0, std::round(divs * 20.0) / 20.0, 4.0); // 1/20 div steps
+            divs = qBound(-4.0, std::round(divs * m_offsSteps) / m_offsSteps, 4.0); // the meter's steps
             const double off = divs * vdiv;
             if (off != m_tagOffs[c]) {
                 m_tagOffs[c] = off;

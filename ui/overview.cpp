@@ -131,8 +131,10 @@ void OverviewStrip::buildEnvelope()
             continue;
         // Per-column min/max over the record (index space: the strip shows
         // the record edge to edge).
-        const int cols = gw;
         const int n = cf.v.size();
+        int cols = gw;
+        if (rec.recT1 > rec.recT0) // stopped in the middle of a slow capture: the rest stays empty
+            cols = qBound(1, qRound(gw * double(n) * cf.xinc / (rec.recT1 - rec.recT0)), gw);
         const bool peak = cf.isPeak();
         QVector<double> lo(cols + 1), hi(cols + 1);
         for (int i = 0; i <= cols; ++i) {

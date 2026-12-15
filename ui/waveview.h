@@ -100,6 +100,7 @@ public:
     void channelsRelabeled() { m_liveDirty = true; update(); } // theme::setChannelsSwapped
     // The meter's Display > Samples (DISP:CONT? REDUCTION): 0 Peak, 1 HD mean, 2 Auto; -1 unknown.
     void setMeterReduction(int r);
+    void setCaps(const DeviceCaps &caps); // time bases, and whether the record start wanders
     void setXyAllowed(bool on) { m_xyAllowed = on; m_liveDirty = true; update(); } // false with one input (ZT702S): XY greyed out
     void resetPan() { m_runShift = 0.0; m_devLock = false; m_liveDirty = true; } // keep in sync with FramePump::start()
     int cursorMode() const { return m_curMode; }
@@ -146,7 +147,7 @@ private:
     void applyDeviceWindow(); // running: view = the device screen window
     void viewToRecord();      // stopped (first frame): fit the record
     void clampView();
-    QList<double> spanLadder() const; // absolute 1-2-5 spans (100 ns .. 200 s)
+    QList<double> spanLadder() const; // 10 divisions of each time base
     void zoomAt(int dir, double frac); // wheel logic, anchor at frac of the grid
 
     // Vertical mapping: the frame's own V/div and offset; a ground
@@ -234,6 +235,9 @@ private:
     RollHist m_hist;
     qint64 m_histBase = 0;     // PC ms of history time 0
     void histFeed(const WaveFrame &f);
+    QList<double> m_timebases = DeviceCaps{}.timebases();
+    double m_originSlack = 0.0; // samples xorig may move by without clearing the ghosts
+    double m_offsSteps = 20.0;  // CHAN:OFFS steps per division (DeviceCaps::offsSteps)
     bool m_devLock = false;   // preview pending: frames don't move the view
     QElapsedTimer m_devLockSince;
     double m_wheelAcc = 0.0;    // wheel/trackpad travel not yet turned into a step

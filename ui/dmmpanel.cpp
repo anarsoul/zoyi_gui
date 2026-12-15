@@ -381,6 +381,34 @@ void DmmPanel::setActive(bool on)
     }
 }
 
+void DmmPanel::refuse(const QString &cmd)
+{
+    QString c = cmd.trimmed();
+    if (c.startsWith(QLatin1String("DMM:"), Qt::CaseInsensitive))
+        c = c.mid(4);
+    const QString tip = tr("This meter does not have it");
+    for (int i = 0; i < kFnCount; ++i)
+        if (c.compare(QLatin1String(kFns[i].cmd), Qt::CaseInsensitive) == 0) {
+            m_fnButtons.at(i)->setEnabled(false);
+            m_fnButtons.at(i)->setToolTip(tip);
+        }
+    if (c.startsWith(QLatin1String("FUNC2 "), Qt::CaseInsensitive)) {
+        m_freq->setChecked(false);
+        m_freq->setEnabled(false);
+        m_freq->setToolTip(tip);
+    }
+}
+
+void DmmPanel::resetRefused()
+{
+    for (QPushButton *b : m_fnButtons) {
+        b->setEnabled(true);
+        b->setToolTip(QString());
+    }
+    m_freq->setEnabled(true);
+    m_freq->setToolTip(tr("Show frequency as a secondary reading"));
+}
+
 void DmmPanel::poll()
 {
     if (!m_active)
@@ -424,6 +452,8 @@ void DmmPanel::onReply(int tag, const QString &text)
     case TUnit: {
         const QSignalBlocker b(m_tunit);
         m_tunit->setCurrentIndex(text.contains(QLatin1Char('F')) ? 1 : 0);
+        m_tunit->setEnabled(!text.startsWith(QLatin1String("NAN"))); // no temperature function
+        m_fnButtons.at(12)->setEnabled(m_tunit->isEnabled());
         break;
     }
     default:
@@ -512,6 +542,8 @@ void DmmPanel::applyResult(const QString &text)
         flags << chip.arg(QStringLiteral("#38bdf8"), tr("REL"));
     if (health != 0 && health != 6 && health >= 0 && health < 9)
         flags << chip.arg(QStringLiteral("#94a3b8"), QString::fromLatin1(kHealth[health]));
+    else if (health == 14) // the chip shows no number
+        flags << chip.arg(QStringLiteral("#94a3b8"), tr("NO READING"));
     m_flags->setText(flags.join(QStringLiteral("&nbsp;&nbsp;")));
 
     // Trend and log once per new meter reading (sequence).
@@ -580,6 +612,7 @@ void DmmPanel::applyRanges(const QString &text)
         m_range->addItem(t + QLatin1Char(' ') + pre + unit);
     }
     m_range->setEnabled(m_range->count() > 0);
+    m_auto->setEnabled(m_range->count() > 0); // NAN: the meter chooses the range by itself
 }
 
 void DmmPanel::toggleLog(bool on)

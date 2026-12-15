@@ -33,6 +33,21 @@ bool isOperationWait(const QString &cmd)
 
 } // namespace
 
+// hantek2xx2-fw answers nothing while one of these sets runs.
+int ScpiClient::setWaitMs(const QString &cmd)
+{
+    const auto is = [&cmd](const char *head) { return cmd.startsWith(QLatin1String(head), Qt::CaseInsensitive); };
+    if (is("AUT") && !is("AUTO "))
+        return 15000; // up to 4 s
+    if (is("CAL"))
+        return 120000; // CAL:ZERO: about 26 s with one channel on, longer with both
+    if (is("CONF") || is("SYST:MODE"))
+        return 6000; // a multimeter function: up to 2 s
+    if (is("SYST:KEY ") && cmd.contains(QLatin1Char(','))) // the reply comes when the key is released
+        return qBound(0, cmd.section(QLatin1Char(','), 1).trimmed().toInt(), 10000) + 3000;
+    return 0;
+}
+
 bool ScpiClient::isBleTarget(const QString &target)
 {
     return target.startsWith(QLatin1String("ble://"), Qt::CaseInsensitive);
@@ -307,6 +322,8 @@ int ScpiClient::silentLimitMs() const
 
 int ScpiClient::taskTimeoutMs(const Task &t) const
 {
+    if (t.waitMs > 0)
+        return t.waitMs;
     if (isOperationWait(t.cmd))
         return kOperationWaitMs;
     if (isSlowQueryCmd(t.cmd))
@@ -439,6 +456,7 @@ qint64 ScpiClient::writeWire(const QByteArray &bytes)
 
 void ScpiClient::openPort(const QString &name)
 {
+    m_setWaitMs = 0;
     const QString target = normalizeTarget(name);
     if (isTransportOpen() || isConnecting()) {
         if (m_target == target)
@@ -1142,6 +1160,12 @@ bool ScpiClient::writeTask(Task &t)
     }
     m_wireQueued += written;
     t.writeEnd = m_wireQueued;
+    if (!t.wantsReply) {
+        m_setWaitMs = qMax(m_setWaitMs, setWaitMs(t.cmd));
+    } else if (m_setWaitMs > 0) {
+        t.waitMs = qMax(m_setWaitMs, taskTimeoutMs(t));
+        m_setWaitMs = 0;
+    }
     return true;
 }
 
@@ -1301,12 +1325,13 @@ void ScpiClient::processRx(bool gotBytes)
             const int code = line.section(QLatin1Char(','), 0, 0).toInt();
             if (code != 0) {
                 emit traffic(QStringLiteral("! SYST:ERR ") + line);
-                emit scpiError(line);
+                emit scpiError(line, cur.errFor);
                 if (++m_errDrain < 8) {
                     Task e;
                     e.cmd = QStringLiteral("SYST:ERR?");
                     e.wantsReply = true;
                     e.isErrCheck = true;
+                    e.errFor = cur.errFor;
                     m_queue.push_front(std::move(e));
                 }
             }
@@ -1378,6 +1403,7 @@ void ScpiClient::desyncResync(const QString &cmd, const char *why)
 
 void ScpiClient::startResync()
 {
+    m_setWaitMs = 0;
     if (m_closing)
         return; // nothing after the leave's OFF: the port closes anyway
     m_resync = true;
@@ -1515,6 +1541,7 @@ void ScpiClient::finishSet(const Task &done)
         e.cmd = QStringLiteral("SYST:ERR?");
         e.wantsReply = true;
         e.isErrCheck = true;
+        e.errFor = done.cmd;
         m_queue.push_front(std::move(e));
     }
 }

@@ -36,9 +36,6 @@ struct ChannelFrame {
     double tshift = 0.0;
 };
 
-// Codes per vertical division (measured on the meter, 0.2-5 V/div at 10x).
-constexpr double kCodesPerDiv = 80.0 / 3.0;
-
 // One SNAP lease: both channels of the same trigger frame, plus the
 // horizontal context the view needs: the device screen window
 // (scal/pos), whether the scope is running, and the raw record's time
@@ -129,14 +126,14 @@ public slots:
     void setViewShift(double s);
 
     // Vertical + horizontal controls. field = DeviceState::Field,
-    // ch 1/2. Coup: value != 0 means AC. Each set is followed by a quiet
+    // ch 1/2. Coup: 0 DC, 1 AC, 2 GND. Bwl: 0 off, 1 on. Each set is followed by a quiet
     // read-back of the same setting: it confirms the model and is the
     // barrier that restarts the cycle (a set releases the frame lease).
     void setChannelValue(int ch, int field, double value);
     void setTimeOffset(double s); // absolute TIM:OFFS (Position box, zero)
 
     // Trigger controls. field = DeviceState::TrigField. TSour: 1/2,
-    // TSlop: != 0 rising, TLev: V, TSwe: 0 AUTO/1 NORM/2 SING, TNrej: != 0
+    // TSlop: 0 falling, 1 rising, 2 both, TLev: V, TSwe: 0 AUTO/1 NORM/2 SING, TNrej: != 0
     // on. Same set + quiet read-back barrier as setChannelValue.
     void setTriggerValue(int field, double value);
     // PC-side sub-sample trigger alignment, default on.
@@ -221,7 +218,11 @@ private:
     bool measDue() const;
     void updateRecordWait();
     int recordWaitMs() const;
-    static double ladderStep(double cur, int dir); // 1-2-5, 10 ns .. 20 s
+    double ladderStep(double cur, int dir) const; // in DeviceCaps::timebases()
+    int recordLength(int count) const;
+    void showEmptyAxes();
+    double m_shownScal = 0.0, m_shownPos = 0.0; // of the last frame handed to the view
+    void betweenFrames(); // the due status query and one state poll
 
     ScpiClient *m_client = nullptr;
     QTimer m_retry;     // 30 ms after a skipped frame
@@ -237,6 +238,27 @@ private:
 
     bool m_active = false;
     unsigned m_gen = 0;
+    // seqFirst: what a capture was read for. While it runs the meter sends a capture only once as a
+    // block (WAV:FRAM?, WAV:ENV?). One whose answer was dropped, or that a new window needs again, is
+    // read with WAV:PRE? and WAV:DATA?, which give the capture it holds without a wait.
+    struct FetchKey {
+        double scal = 0.0, pos = 0.0;
+        int start = 0, count = 0;
+        bool ch1 = false, ch2 = false;
+        bool sameScreen(const FetchKey &o) const // a capture of before fits the settings of now
+        {
+            return qAbs(scal - o.scal) <= 1e-6 * scal && qAbs(pos - o.pos) < 0.05 && ch1 == o.ch1
+                   && ch2 == o.ch2;
+        }
+        bool sameWindow(const FetchKey &o) const { return start == o.start && count == o.count; }
+    };
+    FetchKey fetchKey() const { return {m_scal, m_pos, m_winStart, m_winCount, m_chOn[0], m_chOn[1]}; }
+    FetchKey m_fetchKey;   // of the last read
+    FetchKey m_shownKey;   // of the last frame
+    int m_shownSeq = -1;   // its capture
+    int m_sentSeq = -1;    // the last capture that came as a block
+    bool m_reread = false; // this cycle reads the held capture
+    bool captureShown(int seq) const;
     int m_points = 4000;
     bool m_chOn[2] = {true, true};
     int m_dispGot = 0;
@@ -314,6 +336,7 @@ private:
     int m_capGot = 0;
     int m_pollIdx = 0;
     bool m_noTrigMode = false; // TRIG:MODE? answered NAN: not polled again
+    bool m_noTrigNrej = false; // the same for TRIG:EDGE:NREJ?
     QElapsedTimer m_pollClock; // >= kPollGapMs between poll queries
     QElapsedTimer m_measClock; // >= 250 ms between WAV:MEAS? queries
     bool m_perfWarned = false; // core clock warning logged once per connect

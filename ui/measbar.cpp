@@ -35,7 +35,7 @@ bool screenCodes(const WaveFrame &f, const ChannelFrame &c, QVector<int8_t> &out
     }
     // The meter's own time base: xorig without the PC-side sub-sample shift.
     const double x0 = c.xorig - c.tshift;
-    const double t0 = -(qBound(0.0, f.pos, 100.0) / 100.0) * 10.0 * f.scal;
+    const double t0 = -(f.pos / 100.0) * 10.0 * f.scal;
     const double t1 = t0 + 10.0 * f.scal;
     const int i0 = qMax(0, int(std::ceil((t0 - x0) / c.xinc - 1e-6)));
     const int i1 = qMin(c.count - 1, int(std::floor((t1 - x0) / c.xinc + 1e-6)));

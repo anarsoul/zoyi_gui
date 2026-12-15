@@ -638,7 +638,7 @@ void McpServer::callTool(const QString &name, const QJsonObject &args, const Res
             result(textResult(QStringLiteral("The meter is already in %1 mode.").arg(m)));
             return;
         }
-        if (!st.parallel && !st.reconnect) {
+        if (!st.parallel && !st.keepsLink && !st.reconnect) {
             result(textResult(QStringLiteral("Turn on More > Auto reconnect in the app first: without the parallel "
                                              "session the meter restarts its USB link on a mode change."), true));
             return;
@@ -752,22 +752,29 @@ void McpServer::callTool(const QString &name, const QJsonObject &args, const Res
         }
         result(jsonResult(out));
     } else if (name == QLatin1String("screenshot")) {
-        scpi(QStringLiteral("DISP:DATA?"), true, true, true, 15000,
-             [result](bool ok, const QString &problem, const QByteArray &bmp) {
-                 const QImage image = ok ? QImage::fromData(bmp, "BMP") : QImage();
-                 if (image.isNull()) {
-                     result(textResult(ok ? QStringLiteral("The meter sent no image.") : problem, true));
-                     return;
-                 }
-                 QByteArray png;
-                 QBuffer buffer(&png);
-                 buffer.open(QIODevice::WriteOnly);
-                 image.save(&buffer, "PNG");
-                 result({{QStringLiteral("content"),
-                          QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("image")},
-                                                 {QStringLiteral("data"), QString::fromLatin1(png.toBase64())},
-                                                 {QStringLiteral("mimeType"), QStringLiteral("image/png")}}}}});
-             });
+        const auto shoot = [this, result] {
+            scpi(QStringLiteral("DISP:DATA?"), true, true, true, 15000,
+                 [this, result](bool ok, const QString &problem, const QByteArray &bmp) {
+                     m_host->holdRemote(false);
+                     const QImage image = ok ? QImage::fromData(bmp, "BMP") : QImage();
+                     if (image.isNull()) {
+                         result(textResult(ok ? QStringLiteral("The meter sent no image.") : problem, true));
+                         return;
+                     }
+                     QByteArray png;
+                     QBuffer buffer(&png);
+                     buffer.open(QIODevice::WriteOnly);
+                     image.save(&buffer, "PNG");
+                     result({{QStringLiteral("content"),
+                              QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("image")},
+                                                     {QStringLiteral("data"), QString::fromLatin1(png.toBase64())},
+                                                     {QStringLiteral("mimeType"), QStringLiteral("image/png")}}}}});
+                 });
+        };
+        if (const int wait = m_host->holdRemote(true))
+            QTimer::singleShot(wait, this, shoot);
+        else
+            shoot();
     } else if (name == QLatin1String("scpi_query") || name == QLatin1String("scpi_command")) {
         const QString cmd = args.value(QStringLiteral("command")).toString().trimmed();
         const bool asQuery = name == QLatin1String("scpi_query");
@@ -976,7 +983,8 @@ void McpServer::scpi(const QString &cmd, bool wantsReply, bool raw, bool quiet, 
     if (wantsReply)
         track(cookie, cmd, timeoutMs, key, errCookie, reply);
     if (errReply)
-        track(errCookie, QStringLiteral("SYST:ERR?"), timeoutMs + 5000, key, 0, errReply);
+        track(errCookie, QStringLiteral("SYST:ERR?"),
+              timeoutMs + 5000 + (wantsReply ? 0 : ScpiClient::setWaitMs(cmd)), key, 0, errReply);
     // The UI lane (ahead): before the frame pump's traffic, in order with the window's own commands.
     // A SYST:ERR? goes in the same call, right behind its command.
     QMetaObject::invokeMethod(client, [client, cmd, cookie, wantsReply, raw, quiet, errCookie, key] {

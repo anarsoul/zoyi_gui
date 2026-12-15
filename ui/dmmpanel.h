@@ -28,6 +28,10 @@ public:
     void setActive(bool on); // polling on/off (page shown and link up)
     void setPrefixed(bool on) { m_prefixed = on; } // SYST:PAR ON: sets go out as DMM:<cmd>
     void onReply(int tag, const QString &text);
+    // The meter does not know this set (-113): its function or secondary reading button is greyed
+    // out until resetRefused(), on a new connection.
+    void refuse(const QString &cmd);
+    void resetRefused();
 
 signals:
     void wantRequest(int tag, const QString &cmd, bool raw);

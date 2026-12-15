@@ -14,9 +14,11 @@
 
 namespace {
 // SOUR:FUNC? replies, in firmware Shape order (src/scpi/generator.cpp).
-const char *const kShapes[] = {"SIN", "SQU", "TRI", "HALF", "POS", "RAMP"};
+// The last one is of GEN=AWG only.
+const char *const kShapes[] = {"SIN", "SQU", "TRI", "HALF", "POS", "RAMP", "TRAP"};
+constexpr int kShapeCount = int(sizeof kShapes / sizeof *kShapes);
 const char *const kShapeNames[] = {"Sine", "Square", "Triangle", "Half sine", "Positive sine",
-                                   "Ramp"};
+                                   "Ramp", "Trapezoid"};
 const char *const kProfs[] = {"DED", "LOW", "HIGH", "CUST"};
 const char *const kProfNames[] = {"Dedicated", "Low", "High", "Custom"};
 } // namespace
@@ -128,9 +130,36 @@ GenPanel::GenPanel(QWidget *parent)
     m_path->setToolTip(tr("Active hardware output path"));
     form->addRow(tr("Path"), m_path);
 
-    m_pinLevel = new QLabel(tr("Logic level, about 3 V (fixed)"), this);
-    m_pinLevel->setToolTip(tr("The ZT702S generator is a square wave from a logic pin: only frequency and duty can be set"));
+    m_pinLevel = new QLabel(tr("Logic level (fixed)"), this);
+    m_pinLevel->setToolTip(tr("This generator is a square wave at a fixed level: only frequency and duty can be set"));
     form->addRow(tr("Level"), m_pinLevel);
+
+    const auto awgRow = [&](int tag, const char *cmd, const QString &label, double lo, double hi, int decimals,
+                            const QString &suffix, const QString &tip) {
+        auto *b = new QDoubleSpinBox(this);
+        b->setDecimals(decimals);
+        b->setRange(lo, hi);
+        b->setSuffix(suffix);
+        b->setKeyboardTracking(false);
+        b->setToolTip(tip);
+        connect(b, &QDoubleSpinBox::editingFinished, this, [this, b, cmd, decimals] {
+            set(QStringLiteral("%1 %2").arg(QLatin1String(cmd)).arg(b->value(), 0, 'f', decimals));
+        });
+        form->addRow(label, b);
+        m_awgRows << AwgRow{tag, cmd, b};
+    };
+    awgRow(TAmpl, "SOUR:VOLT", tr("Amplitude"), 0.0, 2.5, 3, QStringLiteral(" V"),
+           tr("Peak: 1 V is 2 Vpp. Amplitude and offset together reach 2.5 V at most"));
+    awgRow(TOffs, "SOUR:VOLT:OFFS", tr("Offset"), -2.5, 2.5, 3, QStringLiteral(" V"),
+           tr("DC offset. Amplitude and offset together reach 2.5 V at most"));
+    awgRow(TSymm, "SOUR:FUNC:RAMP:SYMM", tr("Ramp symmetry"), 0.0, 100.0, 0, QStringLiteral(" %"),
+           tr("Part of the period in which the ramp rises; 50 % is a triangle"));
+    awgRow(TRise, "SOUR:TRAP:RISE", tr("Trapezoid rise"), 0.0, 100.0, 0, QStringLiteral(" %"),
+           tr("Rise, high and fall together cannot exceed 100 % of the period"));
+    awgRow(TTop, "SOUR:TRAP:HIGH", tr("Trapezoid high"), 0.0, 100.0, 0, QStringLiteral(" %"),
+           tr("Rise, high and fall together cannot exceed 100 % of the period"));
+    awgRow(TFall, "SOUR:TRAP:FALL", tr("Trapezoid fall"), 0.0, 100.0, 0, QStringLiteral(" %"),
+           tr("Rise, high and fall together cannot exceed 100 % of the period"));
 
     m_startup = new QComboBox(this);
     m_startup->addItems({tr("Off"), tr("Restore last")});
@@ -162,18 +191,43 @@ void GenPanel::setActive(bool on)
 void GenPanel::setGenerator(const QString &gen)
 {
     m_pin = gen == QLatin1String("PIN");
+    m_awg = gen == QLatin1String("AWG");
+    const QStringList served = m_pin ? QStringList{QStringLiteral("SQU")}
+                               : m_awg ? QStringList{QStringLiteral("SIN"), QStringLiteral("SQU"),
+                                                     QStringLiteral("RAMP"), QStringLiteral("TRAP")}
+                                       : QStringList{QStringLiteral("SIN"), QStringLiteral("SQU"), QStringLiteral("TRI"),
+                                                     QStringLiteral("HALF"), QStringLiteral("POS"), QStringLiteral("RAMP")};
     for (int i = 0; i < m_shape->count(); ++i)
-        theme::setItemUsable(m_shape, i, !m_pin || QLatin1String(kShapes[i]) == QLatin1String("SQU"),
-                             tr("The ZT702S generator plays a square only"));
-    m_freq->setRange(m_pin ? 0.1 : 0.001, m_pin ? 5e6 : 10e6);
+        theme::setItemUsable(m_shape, i, served.contains(QLatin1String(kShapes[i])),
+                             tr("This meter's generator does not have this shape"));
+    updateFreqRange();
     // Widget by widget: QFormLayout::setRowVisible needs Qt 6.4 (the Windows 7 build is Qt 5.15).
     const QList<QWidget *> dac = {m_prof, m_low, m_high, m_drive, m_path,
                                   m_form->labelForField(m_prof), m_form->labelForField(m_codes),
                                   m_form->labelForField(m_drive), m_form->labelForField(m_path)};
     for (QWidget *w : dac)
-        w->setVisible(!m_pin);
+        w->setVisible(!m_pin && !m_awg);
     m_pinLevel->setVisible(m_pin);
     m_form->labelForField(m_pinLevel)->setVisible(m_pin);
+    for (const AwgRow &r : m_awgRows) {
+        r.box->setVisible(m_awg);
+        m_form->labelForField(r.box)->setVisible(m_awg);
+    }
+    readAll(); // the page may have been read before SYST:CAP? answered
+}
+
+// GEN=AWG (hantek2xx2-fw): 1 Hz up to the limit of the waveform. GEN=PIN keeps 0.1 Hz, which the
+// ZT702S has; a Hantek refuses it (-222).
+void GenPanel::updateFreqRange()
+{
+    double hi = 10e6;
+    if (m_awg) {
+        const QString shape = QString::fromLatin1(kShapes[qBound(0, m_shape->currentIndex(), kShapeCount - 1)]);
+        hi = shape == QLatin1String("SIN") ? 25e6 : shape == QLatin1String("RAMP") ? 1e6
+             : shape == QLatin1String("TRAP") ? 5e6 : 10e6;
+    }
+    const QSignalBlocker b(m_freq);
+    m_freq->setRange(m_awg ? 1.0 : m_pin ? 0.1 : 0.001, hi);
 }
 
 void GenPanel::readAll()
@@ -185,10 +239,13 @@ void GenPanel::readAll()
                                     "SOUR:SQU:DRIV?", "SOUR:LEV:PATH?", "OUTP?",
                                     "OUTP:STAR?"};
     for (int i = 0; i < 10; ++i) {
-        if (m_pin && TFunc + i >= TProf && TFunc + i <= TPath)
+        if ((m_pin || m_awg) && TFunc + i >= TProf && TFunc + i <= TPath)
             continue; // no DAC levels: refused (-241)
         emit wantRequest(TFunc + i, QString::fromLatin1(q[i]), false);
     }
+    if (m_awg)
+        for (const AwgRow &r : m_awgRows)
+            emit wantRequest(r.tag, QLatin1String(r.cmd) + QLatin1Char('?'), false);
 }
 
 void GenPanel::set(const QString &cmd)
@@ -205,13 +262,23 @@ void GenPanel::onReply(int tag, const QString &text)
         return;
     const QString t = text.trimmed().toUpper();
     bool ok = false;
+    for (const AwgRow &r : m_awgRows)
+        if (r.tag == tag) {
+            const double v = t.toDouble(&ok);
+            if (ok) {
+                const QSignalBlocker b(r.box);
+                r.box->setValue(v);
+            }
+            return;
+        }
     switch (tag) {
     case TFunc:
-        for (int i = 0; i < 6; ++i)
+        for (int i = 0; i < kShapeCount; ++i)
             if (t == QLatin1String(kShapes[i])) {
                 const QSignalBlocker b(m_shape);
                 m_shape->setCurrentIndex(i);
             }
+        updateFreqRange();
         break;
     case TFreq: {
         const double v = t.toDouble(&ok);
@@ -267,6 +334,7 @@ void GenPanel::onReply(int tag, const QString &text)
     case TStart: {
         const QSignalBlocker b(m_startup);
         m_startup->setCurrentIndex(t.startsWith(QLatin1String("REST")) ? 1 : 0);
+        m_startup->setEnabled(t != QLatin1String("NAN")); // not every firmware has it
         break;
     }
     default:
