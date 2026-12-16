@@ -257,7 +257,6 @@ private:
     FetchKey m_shownKey;   // of the last frame
     int m_shownSeq = -1;   // its capture
     int m_sentSeq = -1;    // the last capture that came as a block
-    int m_zeroFrames = 0;  // blocks in a row whose second channel was all zero bytes
     bool m_reread = false; // this cycle reads the held capture
     bool captureShown(int seq) const;
     int m_points = 4000;

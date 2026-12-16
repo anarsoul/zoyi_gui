@@ -160,7 +160,6 @@ void FramePump::start()
     m_sour = 0;
     m_seq = -1;
     m_shownSeq = m_sentSeq = -1;
-    m_zeroFrames = 0;
     m_reread = false;
     m_newSeqClock.invalidate();
     m_preCache[0].clear();
@@ -1202,20 +1201,6 @@ bool FramePump::parseBlock(const QByteArray &data, int &seq, ChannelFrame (&out)
         }
         ChannelFrame &cf = out[idx];
         const char *src = data.constData() + pos;
-        // seqFirst: the second channel is zero bytes when the capture was gone before it was sent
-        // (a key changed a setting, or the host was slow). The meter queues -230 for it. A signal below
-        // the screen gives zero bytes too: after kZeroDrops such frames in a row they are taken as real.
-        constexpr int kZeroDrops = 2;
-        const bool zeros = m_caps.seqFirst && k == 1 && std::all_of(src, src + need, [](char b) { return b == 0; });
-        if (k == 1 && !zeros)
-            m_zeroFrames = 0;
-        if (zeros && m_zeroFrames < kZeroDrops) {
-            ++m_zeroFrames;
-            if (err)
-                *err = QStringLiteral(". WAV:FRAM? lost the second channel: frame dropped");
-            m_client->drainAfterQuietNan(QStringLiteral("WAV:FRAM?"));
-            return false;
-        }
         cf.v.resize(pts);
         const float yorg = float(cf.yorg), yref = float(cf.yref), yinc = float(cf.yinc);
         if (bpp == 2) {
@@ -2498,11 +2483,20 @@ void FramePump::setChannelValue(int ch, int field, double value)
                          .arg(QLatin1String(kFieldCmd[field]), arg),
                      0, false, false, false, key, true);
     if (field == DeviceState::Scal || field == DeviceState::Prob) {
-        // The meter keeps position in divisions and the trigger level as an
-        // ADC code, so CHAN:OFFS and TRIG:EDGE:LEV volts follow a V/div or
-        // probe change. Re-read both ahead of the barrier, so a stopped
+        // The meter keeps position in divisions, so CHAN:OFFS volts follow a
+        // V/div or probe change. The trigger level follows too: as an ADC
+        // code on a ZOYI meter, and on hantek2xx2-fw when it stops at the
+        // edge of the screen. Re-read both ahead of the barrier, so a stopped
         // redraw uses the new values.
         submitPoll((ch - 1) * DeviceState::FieldCount + DeviceState::Offs, SPoll, true, key);
+        submitPoll(DeviceState::kTrigBase + DeviceState::TLev, SPoll, true, key);
+    } else if (field == DeviceState::Offs) {
+        // A new position can push the trigger level to the edge of the screen, where it stops.
+        submitPoll(DeviceState::kTrigBase + DeviceState::TLev, SPoll, true, key);
+    } else if (field == DeviceState::Disp) {
+        // hantek2xx2-fw triggers on the other channel while the trigger channel is off, and goes back
+        // to it when it is on again: TRIG:EDGE:SOUR? answers the channel in use, with its own level.
+        submitPoll(DeviceState::kTrigBase + DeviceState::TSour, SPoll, true, key);
         submitPoll(DeviceState::kTrigBase + DeviceState::TLev, SPoll, true, key);
     }
     submitPoll((ch - 1) * DeviceState::FieldCount + field, SSet, true, key);
