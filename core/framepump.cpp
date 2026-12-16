@@ -5,8 +5,10 @@
 
 #include <QDateTime>
 #include <QSettings>
+#include <algorithm>
 #include <cmath>
 #include <qmath.h>
+#include <utility>
 
 FramePump::FramePump(QObject *parent)
     : QObject(parent)
@@ -157,6 +159,8 @@ void FramePump::start()
     m_xorigFallbackLogged = false;
     m_sour = 0;
     m_seq = -1;
+    m_shownSeq = m_sentSeq = -1;
+    m_reread = false;
     m_newSeqClock.invalidate();
     m_preCache[0].clear();
     m_preCache[1].clear();
@@ -182,9 +186,10 @@ void FramePump::start()
     // later SYST:ERR? check does not report them against a user command.
     m_state = DeviceState{};
     m_caps = DeviceCaps{};
-    m_capGot = 0;
+    m_capSeen = false;
+    m_capAsks = 0;
     m_pollIdx = 0;
-    m_noTrigMode = false;
+    m_noTrigMode = m_noTrigNrej = false;
     m_perfWarned = false;
     m_alignHit = m_alignMiss = 0;
     m_pollClock.start();
@@ -195,11 +200,7 @@ void FramePump::start()
     for (int i = 0; i < DeviceState::kPollCount; ++i)
         if (pollServed(i))
             submitPoll(i, SPoll, false);
-    static const char *const kCaps[] = {"WAV:POIN?", "SYST:STAL?", "SYST:BOOT?",
-                                        "SYST:CAP?", "WAV:POIN:MODE?", "WAV:FRAM?",
-                                        "WAV:ENV? 100", "WAV:MEAS?"};
-    for (int i = 0; i < 5; ++i)
-        m_client->submit(QLatin1String(kCaps[i]), cookie(SCap, i), true, false, true);
+    askCaps();
     const int pts = effectivePoints();
     emit info(QStringLiteral(". pump start (%1 pts/ch cap)")
                   .arg(pts > 0 ? QString::number(pts)
@@ -207,6 +208,17 @@ void FramePump::start()
     // CHAN*:DISP? follows SYST:CAP?: slow timebases must not block it behind 20 s probes.
     m_setupRetry.setInterval(wireless() ? 5000 : 2000);
     m_setupRetry.start(); // Recover if startup resync drops CHAN*:DISP?
+}
+
+// The answer to SYST:CAP? sends the rest: the probes of a meter without it, and CHAN<n>:DISP?.
+void FramePump::askCaps()
+{
+    static const char *const kCaps[] = {"WAV:POIN?", "SYST:STAL?", "SYST:BOOT?", "SYST:CAP?",
+                                        "WAV:POIN:MODE?"};
+    ++m_capAsks;
+    m_capGot = 0;
+    for (int i = 0; i < 5; ++i)
+        m_client->submit(QLatin1String(kCaps[i]), cookie(SCap, i), true, false, true);
 }
 
 void FramePump::stop()
@@ -363,6 +375,8 @@ void FramePump::computeScreenWindow()
                                                       : double(m_recN);
     const int n = qRound(qBound(1.0, screenN, double(m_recN)));
     int start = 1 + qRound(posFrac * double(m_recN - n)); // STAR is 1-based
+    if (m_caps.trigFixed && m_baseInt > 0.0)
+        start = qBound(1, 1 + qRound((-m_pos / 10.0 * m_scal - m_recT0) / m_baseInt), qMax(1, m_recN - n + 1));
     // Running pan: dragging scrolls through the record,
     // the trigger stays put. Same record, the window just slides.
     if (m_viewShift != 0.0 && m_baseInt > 0.0)
@@ -376,10 +390,19 @@ void FramePump::computeScreenWindow()
     const int pts = effectivePoints();
     if (pts > 0 && n + 2 * margin > pts)
         margin = qMax(16, (pts - n) / 2);
+    if (pts > 0 && m_recN <= pts)
+        margin = m_recN; // a short record fits as it is (OpenOSC's have 32768 points and more)
     const int first = qBound(1, start - margin, m_recN);
     const int last = qBound(first, start + n - 1 + margin, m_recN);
     m_winStart = first;
     m_winCount = last - first + 1;
+}
+
+// While a capture goes on, PRE? counts the points so far. Where the trigger has its own place in the
+// record the rest is known: ACQ:MDEP?.
+int FramePump::recordLength(int count) const
+{
+    return m_caps.trigFixed ? qMax(count, m_state.tele.mdep) : count;
 }
 
 void FramePump::kickCycle()
@@ -422,12 +445,14 @@ void FramePump::kickCycle()
         m_cycleUsedView = true;
         m_client->submit(QStringLiteral("WAV:VIEW? %1").arg(qBound(100, effectivePoints(), 1024)),
                          cookie(CFram, 0), true, true, true);
-    } else if (m_caps.frame && !m_rolling) {
+    } else if (m_caps.frame && !m_rolling && !m_caps.seqFirst) {
         if (!wireless())
             m_client->submit(QStringLiteral("WAV:SNAP"), 0, false, false, true);
         m_client->submit(QStringLiteral("WAV:FRAM?"), cookie(CFram, 0), true, true, true);
     } else {
-        m_client->submit(QStringLiteral("WAV:SNAP"), 0, false, false, true);
+        // seqFirst: nothing waits on the meter, so commands pass between two slow captures.
+        if (!m_caps.seqFirst)
+            m_client->submit(QStringLiteral("WAV:SNAP"), 0, false, false, true);
         m_client->submit(QStringLiteral("WAV:SEQ?"), cookie(SSeq, 0), true, false, true);
     }
 }
@@ -525,6 +550,7 @@ void FramePump::onText(qint64 cookieV, const QString &cmd, const QString &answer
         if (ch >= 0 && ch < 8 && flags[ch])
             *flags[ch] = have;
         if (ch == 3) {
+            m_capSeen = true;
             m_caps.parseCap(answer);
             if (m_caps.cap) {
                 // SYST:CAP? already reported WAVE/ENV/VIEW/MEAS: skip the slow startup
@@ -593,7 +619,7 @@ void FramePump::onText(qint64 cookieV, const QString &cmd, const QString &answer
         }
     } else if (step == SPos || step == RPos) {
         const double v = answer.toDouble();
-        if (v >= 0.0 && v <= 100.0) {
+        if (std::abs(v - 50.0) <= 90.0) { // a Hantek's keys move it off the screen: -40..140
             if (step == RPos && std::abs(v - m_pos) >= 0.05)
                 m_ovPos.start(); // moved on the meter: the record moved too
             m_pos = v;
@@ -661,14 +687,14 @@ void FramePump::onText(qint64 cookieV, const QString &cmd, const QString &answer
             cf.yorg = f.at(8).toDouble();
             cf.yref = f.at(9).toDouble();
             cf.stride = 1;
-            cf.vdiv = cf.yinc * kCodesPerDiv;
+            cf.vdiv = cf.yinc * m_caps.codesPerDiv;
             cf.offs = cf.yorg * cf.yinc;
         }
     } else if (step == SBase) {
         bool baseOk = false;
         const QStringList f = answer.split(QLatin1Char(','));
         if (f.size() >= 10) {
-            const int count = f.at(2).toInt();
+            const int count = recordLength(f.at(2).toInt());
             const double xinc = f.at(4).toDouble();
             if (count > 0 && xinc > 0.0) {
                 if (m_setupQuiet
@@ -712,7 +738,7 @@ void FramePump::onText(qint64 cookieV, const QString &cmd, const QString &answer
     } else if (step == SRec || step == RRec) {
         const QStringList f = answer.split(QLatin1Char(','));
         if (f.size() >= 10) {
-            const int count = f.at(2).toInt();
+            const int count = recordLength(f.at(2).toInt());
             const double xinc = f.at(4).toDouble();
             const bool sameRate = std::abs(xinc - m_baseInt) <= 1e-6 * xinc;
             // Roll timebase: the record grows sample by sample, so a
@@ -826,6 +852,12 @@ void FramePump::onText(qint64 cookieV, const QString &cmd, const QString &answer
             m_retry.start();
             return;
         }
+        if (m_caps.seqFirst && m_running && captureShown(seq)) { // nothing new yet
+            showEmptyAxes();
+            betweenFrames();
+            m_pace.start(m_scal >= 0.02 ? 15 : 3);
+            return;
+        }
         const bool waited = m_nanSkips > 0;
         if (m_nanSkips > 1)
             emit info(QStringLiteral(". seq NAN run ended, %1 frames skipped")
@@ -843,6 +875,16 @@ void FramePump::onText(qint64 cookieV, const QString &cmd, const QString &answer
             m_client->submit(QStringLiteral("WAV:POIN 0"), 0, false, false, true);
             m_client->submit(QStringLiteral("WAV:PRE?"), cookie(SRollN, 0), true, false, true);
             m_winPoin = 0;
+        } else if (m_caps.seqFirst) {
+            m_fetchKey = fetchKey();
+            m_reread = m_running && seq == m_sentSeq;
+            if (m_reread) {
+                m_preCache[0].clear();
+                m_preCache[1].clear();
+                readChannel();
+            } else {
+                m_client->submit(QStringLiteral("WAV:FRAM?"), cookie(CFram, 0), true, true, true);
+            }
         } else {
             readChannel();
         }
@@ -873,7 +915,7 @@ bool FramePump::applyCyclePre(int ch, const QString &answer)
         cf.yinc = f.at(7).toDouble();
         cf.yorg = f.at(8).toDouble();
         cf.yref = f.at(9).toDouble();
-        cf.vdiv = cf.yinc * kCodesPerDiv;
+        cf.vdiv = cf.yinc * m_caps.codesPerDiv;
         cf.offs = cf.yorg * cf.yinc;
         // toDouble() takes "nan" and "inf": neither may reach the renderer's index math.
         const bool finite = std::isfinite(cf.xinc) && std::isfinite(cf.xorig) && std::isfinite(cf.yinc)
@@ -942,10 +984,16 @@ void FramePump::onRaw(qint64 cookieV, const QString &cmd, const QByteArray &data
         }
         return;
     }
+    const int step = int((cookieV >> 8) & 0xff);
+    if (m_caps.seqFirst && (step == CFram || step == KEnv) && !data.isEmpty()) {
+        bool ok = false;
+        const int seq = data.left(qMax(0, int(data.indexOf(',')))).trimmed().toInt(&ok);
+        if (ok)
+            m_sentSeq = seq; // also when the answer is stale
+    }
     if (!current(cookieV))
         return;
     m_watchdog.start(watchdogMs());
-    const int step = int((cookieV >> 8) & 0xff);
     const int ch = int(cookieV & 0xff);
     if (step == CFram) {
         handleFrameBlock(data);
@@ -1008,6 +1056,18 @@ void FramePump::onRaw(qint64 cookieV, const QString &cmd, const QByteArray &data
     channelDone();
 }
 
+// seqFirst: nothing to read for this capture. It was drawn with this window, or it is of the time
+// base, position or channels of before.
+bool FramePump::captureShown(int seq) const
+{
+    if (seq != m_seq)
+        return false;
+    if (m_rolling)
+        return true;
+    const FetchKey now = fetchKey();
+    return !now.sameScreen(m_fetchKey) || (seq == m_shownSeq && now.sameWindow(m_shownKey));
+}
+
 bool FramePump::rolling() const
 {
     // Firmware rule (request.hpp): ACQ:ROLL on, TIM:SCAL >= 200 ms/div,
@@ -1015,8 +1075,9 @@ bool FramePump::rolling() const
     const TriggerState &t = m_state.trig;
     const Telemetry &y = m_state.tele;
     const bool rollOn = !(y.known & (1 << DeviceState::YRoll)) || y.roll;
-    return m_running && !m_idle && rollOn && m_scal >= 0.2 * (1.0 - 1e-6)
-           && (t.known & (1 << DeviceState::TSwe)) && t.sweep == 0;
+    const bool autoSweep = (t.known & (1 << DeviceState::TSwe)) && t.sweep == 0;
+    return m_running && !m_idle && rollOn && m_scal >= m_caps.rollFrom * (1.0 - 1e-6)
+           && (m_caps.rollMode || autoSweep);
 }
 
 void FramePump::readRoll(const QString &pre)
@@ -1119,7 +1180,7 @@ bool FramePump::parseBlock(const QByteArray &data, int &seq, ChannelFrame (&out)
         cf.yinc = f.at(8).toDouble();
         cf.yorg = f.at(9).toDouble();
         cf.yref = f.at(10).toDouble();
-        cf.vdiv = cf.yinc * kCodesPerDiv;
+        cf.vdiv = cf.yinc * m_caps.codesPerDiv;
         cf.offs = cf.yorg * cf.yinc;
         if (cf.count <= 0 || cf.xinc <= 0.0 || cf.yinc <= 0.0)
             return false;
@@ -1139,9 +1200,9 @@ bool FramePump::parseBlock(const QByteArray &data, int &seq, ChannelFrame (&out)
             return false;
         }
         ChannelFrame &cf = out[idx];
+        const char *src = data.constData() + pos;
         cf.v.resize(pts);
         const float yorg = float(cf.yorg), yref = float(cf.yref), yinc = float(cf.yinc);
-        const char *src = data.constData() + pos;
         if (bpp == 2) {
             cf.vHi.resize(pts);
             for (int i = 0; i < pts; ++i) {
@@ -1166,6 +1227,8 @@ void FramePump::handleFrameBlock(const QByteArray &data)
     // "CHANn,0,type,points,1,xinc,xorig,0,yinc,yorg,yref\n", then nch
     // contiguous raw byte blocks (exact window preamble, even with POIN 0).
     if (data.isEmpty()) {
+        m_shownSeq = m_seq; // no points in this window: not asked for again
+        m_shownKey = m_fetchKey;
         if (!m_rolling) {
             const bool fast = m_cycleStopwatch.elapsed() < 250;
             if (m_nanSkips++ == 0)
@@ -1224,6 +1287,8 @@ void FramePump::handleFrameBlock(const QByteArray &data)
             cf.xorig = right - double(cf.count - 1) * cf.xinc;
             cf.tshift = 0.0;
         } else {
+            if (m_caps.trigFixed && m_winPoin == 0)
+                m_baseInt = cf.xinc; // a slow capture begun before TIM:SCAL still has the old one
             cf.stride = m_baseInt > 0.0 ? qMax(1, qRound(cf.xinc / m_baseInt)) : 1;
             if (m_baseInt > 0.0) {
                 const double t0 = cf.xorig - double(m_meterStart - 1) * m_baseInt;
@@ -1307,6 +1372,13 @@ void FramePump::channelDone()
 
 void FramePump::frameDone()
 {
+    m_shownSeq = m_seq;
+    m_shownKey = m_fetchKey;
+    const bool reread = std::exchange(m_reread, false);
+    if (reread && !m_cycle.ch[0].valid && !m_cycle.ch[1].valid) {
+        m_retry.start(); // no points in this window: the trace stays
+        return;
+    }
     m_cycle.seq = m_seq;
     m_cycle.stampMs = QDateTime::currentMSecsSinceEpoch();
     m_cycle.running = m_running;
@@ -1352,6 +1424,8 @@ void FramePump::frameDone()
         m_ovDue = m_ovAfterSettle = false;
     }
     m_cycle.settled = m_settle == 0;
+    m_shownScal = m_scal;
+    m_shownPos = m_pos;
     if (m_align && !m_rolling)
         alignTrigger();
     emit frame(m_cycle);
@@ -1404,11 +1478,6 @@ void FramePump::frameDone()
             m_client->submit(QStringLiteral("WAV:POIN %1").arg(m_winPoin), 0, false,
                              false, true);
     }
-    if (m_statDue) {
-        m_statDue = false;
-        m_client->submit(QStringLiteral("TRIG:STAT?"), cookie(RStat, 0), true, false,
-                         true);
-    }
     if (m_caps.meas && !m_rolling && !m_cycleUsedView && m_cycle.settled && measDue()) {
         bool any = false;
         for (int i = 0; i < 2; ++i) {
@@ -1428,7 +1497,7 @@ void FramePump::frameDone()
                              true);
         }
     }
-    pollTick(); // At most one state query per frame gap
+    betweenFrames();
 
     const qint64 used = m_cycleStopwatch.elapsed();
     const int minMs = m_rolling ? qMax(m_minCycleMs, kRollCycleMs) : m_minCycleMs;
@@ -1436,6 +1505,33 @@ void FramePump::frameDone()
         m_pace.start(int(minMs - used));
     else
         kickCycle();
+}
+
+// A slow capture takes seconds to come after a change of the time base or the position, and one
+// without a trigger never does: show the new axes without a trace meanwhile.
+void FramePump::showEmptyAxes()
+{
+    const bool soon = m_newSeqClock.isValid() && m_newSeqClock.elapsed() < 300;
+    if (soon || m_rolling || m_refreshMask != 3 || (m_shownScal == m_scal && m_shownPos == m_pos))
+        return;
+    m_shownScal = m_scal;
+    m_shownPos = m_pos;
+    WaveFrame f;
+    f.seq = m_seq;
+    f.stampMs = QDateTime::currentMSecsSinceEpoch();
+    f.scal = m_scal;
+    f.pos = m_pos;
+    emit frame(f);
+}
+
+void FramePump::betweenFrames()
+{
+    if (m_statDue) {
+        m_statDue = false;
+        m_client->submit(QStringLiteral("TRIG:STAT?"), cookie(RStat, 0), true, false,
+                         true);
+    }
+    pollTick(); // At most one state query per frame gap
 }
 
 void FramePump::refreshHoriz()
@@ -1456,29 +1552,20 @@ void FramePump::refreshHoriz()
 void FramePump::syncFromOffset()
 {
     // TIM:OFFS and TRIG:POS are the same knob (measured on the meter): keep both
-    // consistent and clamped to the +-half-screen range POS allows.
+    // consistent and clamped to the +-half-screen range POS allows. With TRIGREC=FIXED
+    // (hantek2xx2-fw) TIM:OFFS and the keys go 9 divisions each way: POS -40..140.
     const double span = 10.0 * m_scal;
     if (span <= 0.0)
         return;
-    m_offs = qBound(-span / 2.0, m_offs, span / 2.0);
-    m_pos = qBound(0.0, 50.0 - 100.0 * m_offs / span, 100.0);
+    const double half = (m_caps.trigFixed ? 0.9 : 0.5) * span;
+    m_offs = qBound(-half, m_offs, half);
+    m_pos = 50.0 - 100.0 * m_offs / span;
     m_offs = (0.5 - m_pos / 100.0) * span;
 }
 
-double FramePump::ladderStep(double cur, int dir)
+double FramePump::ladderStep(double cur, int dir) const
 {
-    // 1-2-5 ladder, 10 ns .. 20 s (the firmware's TIM:SCAL range). the
-    // loop ran one step past it, to 50 s/div.
-    static const QVector<double> ladder = [] {
-        QVector<double> v;
-        for (int e = -8; e <= 1; ++e) {
-            const double base = std::pow(10.0, e);
-            v << base << 2.0 * base;
-            if (e < 1)
-                v << 5.0 * base;
-        }
-        return v;
-    }();
+    const QList<double> ladder = m_caps.timebases();
     int idx = 0;
     double best = -1.0;
     for (int i = 0; i < ladder.size(); ++i) {
@@ -1745,7 +1832,7 @@ void FramePump::finishRecord()
         m_rec.scal = m_scal;
         m_rec.pos = m_pos;
         m_rec.recT0 = cf.xorig;
-        m_rec.recT1 = cf.xorig + double(cf.count - 1) * cf.xinc;
+        m_rec.recT1 = cf.xorig + (double(recordLength(cf.count * cf.stride)) / cf.stride - 1.0) * cf.xinc;
         m_rec.baseInt = cf.xinc;
         m_rec.recN = cf.count;
         m_rec.full = true;
@@ -1824,7 +1911,10 @@ void FramePump::autoscale()
         m_setupRetry.stop();
     }
     m_client->submit(QStringLiteral("AUT"), 0, false, false, false, QString(), true);
-    m_client->submit(QStringLiteral("*OPC?"), cookie(SAuto, 0), true, false, true, QString(), true);
+    // DATA=FRAM (hantek2xx2-fw): AUT answers when it is done, and *OPC? would wait for the trigger of a
+    // single sweep that a failed AUT (100, no signal) left armed. Any query is the barrier there.
+    m_client->submit(m_caps.seqFirst ? QStringLiteral("TRIG:STAT?") : QStringLiteral("*OPC?"), cookie(SAuto, 0), true,
+                     false, true, QString(), true);
     if (!held)
         m_watchdog.start(130000); // past the client's own *OPC? timeout
 }
@@ -1845,11 +1935,11 @@ void FramePump::center()
 namespace {
 // Poll index i: channel i / FieldCount + 1, field i % FieldCount.
 const char *const kFieldCmd[DeviceState::FieldCount] = {"DISP", "SCAL", "OFFS", "COUP",
-                                                        "PROB"};
+                                                        "PROB", "BWL"};
 } // namespace
 
 namespace {
-// Poll indices 10-22: trigger, then telemetry (DeviceState layout).
+// Poll indices from kTrigBase on: trigger, then telemetry (DeviceState layout).
 const char *const kTrigCmd[DeviceState::TrigFieldCount] = {
     "TRIG:EDGE:SOUR", "TRIG:EDGE:SLOP", "TRIG:EDGE:LEV", "TRIG:SWE", "TRIG:EDGE:NREJ", "TRIG:MODE"};
 const char *const kTrigModes[5] = {"EDGE", "PULS", "RUNT", "SLOP", "VID"};
@@ -1892,6 +1982,8 @@ bool FramePump::applyPoll(int idx, const QString &answer)
     if (answer.startsWith(QLatin1String("NAN"))) {
         if (idx == DeviceState::kTrigBase + DeviceState::TMode)
             m_noTrigMode = true;
+        if (idx == DeviceState::kTrigBase + DeviceState::TNrej)
+            m_noTrigNrej = true;
         // Clear counter/quality known bits on NAN so MeasBar reverts to "--".
         const int f = idx - DeviceState::kTeleBase;
         if (f == DeviceState::YFcnt || f == DeviceState::YFqual) {
@@ -1945,13 +2037,21 @@ bool FramePump::applyPoll(int idx, const QString &answer)
         break;
     case DeviceState::Coup: {
         const bool v = answer.startsWith(QLatin1String("AC"));
-        changed = first || v != cs.ac;
+        const bool g = answer.startsWith(QLatin1String("GND"));
+        changed = first || v != cs.ac || g != cs.gnd;
         cs.ac = v;
+        cs.gnd = g;
         break;
     }
     case DeviceState::Prob:
         ok = setD(cs.prob);
         break;
+    case DeviceState::Bwl: {
+        const bool v = answer.startsWith(QLatin1String("20M"));
+        changed = first || v != cs.bwl;
+        cs.bwl = v;
+        break;
+    }
     }
     if (ok)
         cs.known |= 1 << f;
@@ -1983,14 +2083,16 @@ bool FramePump::applyTrigPoll(int idx, const QString &answer)
         }
         case DeviceState::TSlop: {
             bool r;
-            if (answer.startsWith(QLatin1String("POS")))
+            const bool both = answer.startsWith(QLatin1String("RFAL"));
+            if (both || answer.startsWith(QLatin1String("POS")))
                 r = true;
             else if (answer.startsWith(QLatin1String("NEG")))
                 r = false;
             else
                 return false;
-            changed = first || r != t.rising;
+            changed = first || r != t.rising || both != t.both;
             t.rising = r;
+            t.both = both;
             break;
         }
         case DeviceState::TLev: {
@@ -2150,6 +2252,13 @@ bool FramePump::pollServed(int idx) const
 {
     if (idx == DeviceState::kTrigBase + DeviceState::TMode)
         return !m_noTrigMode;
+    if (idx == DeviceState::kTrigBase + DeviceState::TNrej)
+        return !m_noTrigNrej;
+    if (idx < DeviceState::kTrigBase && idx % DeviceState::FieldCount == DeviceState::Bwl)
+        return m_caps.bwl;
+    const int tele = idx - DeviceState::kTeleBase;
+    if (tele == DeviceState::YPerf || tele == DeviceState::YFcnt || tele == DeviceState::YFqual)
+        return m_caps.counter;
     if (idx == DeviceState::kTeleBase + DeviceState::YSwap)
         return m_caps.done && (m_caps.data.contains(QLatin1String("SWAP")) || m_caps.data.contains(QLatin1String("CONT")));
     if (idx == DeviceState::kTeleBase + DeviceState::YReduce)
@@ -2174,7 +2283,7 @@ void FramePump::setTriggerValue(int field, double value)
         break;
     }
     case DeviceState::TSlop:
-        arg = value != 0.0 ? QStringLiteral("POS") : QStringLiteral("NEG");
+        arg = value >= 1.5 ? QStringLiteral("RFAL") : value != 0.0 ? QStringLiteral("POS") : QStringLiteral("NEG");
         break;
     case DeviceState::TLev: {
         // Keep the level on screen (+-4 div of the trigger channel, its
@@ -2272,15 +2381,18 @@ void FramePump::alignTrigger()
     // ring across the level more than once between two samples: scan the pair
     // in sub-steps and refine the crossing nearest t = 0.
     const bool onCurve = m_alignSinc && !cf.isPeak();
+    bool up = t.rising; // the slope looked for; with both slopes, that of the pair
     const auto starting = [&](double u) {
         const double y = lanczosCurve(cf.v, u);
-        return t.rising ? y <= L : y >= L;
+        return up ? y <= L : y >= L;
     };
     for (int i = base - 2; i <= base + 2; ++i) {
         if (i < 0 || i + 1 >= n)
             continue;
         const float a = cf.v.at(i), b = cf.v.at(i + 1);
-        const bool hit = t.rising ? (a < L && b >= L) : (a > L && b <= L);
+        if (t.both)
+            up = a < b;
+        const bool hit = up ? (a < L && b >= L) : (a > L && b <= L);
         if (!hit || a == b)
             continue;
         double at = double(i) + double(L - a) / double(b - a);
@@ -2333,7 +2445,10 @@ void FramePump::setChannelValue(int ch, int field, double value)
         arg = value != 0.0 ? QStringLiteral("1") : QStringLiteral("0");
         break;
     case DeviceState::Coup:
-        arg = value != 0.0 ? QStringLiteral("AC") : QStringLiteral("DC");
+        arg = value >= 1.5 ? QStringLiteral("GND") : value != 0.0 ? QStringLiteral("AC") : QStringLiteral("DC");
+        break;
+    case DeviceState::Bwl:
+        arg = value != 0.0 ? QStringLiteral("20M") : QStringLiteral("OFF");
         break;
     case DeviceState::Offs: {
         // The meter refuses (-222) an offset beyond +-4 div of its own
@@ -2368,11 +2483,20 @@ void FramePump::setChannelValue(int ch, int field, double value)
                          .arg(QLatin1String(kFieldCmd[field]), arg),
                      0, false, false, false, key, true);
     if (field == DeviceState::Scal || field == DeviceState::Prob) {
-        // The meter keeps position in divisions and the trigger level as an
-        // ADC code, so CHAN:OFFS and TRIG:EDGE:LEV volts follow a V/div or
-        // probe change. Re-read both ahead of the barrier, so a stopped
+        // The meter keeps position in divisions, so CHAN:OFFS volts follow a
+        // V/div or probe change. The trigger level follows too: as an ADC
+        // code on a ZOYI meter, and on hantek2xx2-fw when it stops at the
+        // edge of the screen. Re-read both ahead of the barrier, so a stopped
         // redraw uses the new values.
         submitPoll((ch - 1) * DeviceState::FieldCount + DeviceState::Offs, SPoll, true, key);
+        submitPoll(DeviceState::kTrigBase + DeviceState::TLev, SPoll, true, key);
+    } else if (field == DeviceState::Offs) {
+        // A new position can push the trigger level to the edge of the screen, where it stops.
+        submitPoll(DeviceState::kTrigBase + DeviceState::TLev, SPoll, true, key);
+    } else if (field == DeviceState::Disp) {
+        // hantek2xx2-fw triggers on the other channel while the trigger channel is off, and goes back
+        // to it when it is on again: TRIG:EDGE:SOUR? answers the channel in use, with its own level.
+        submitPoll(DeviceState::kTrigBase + DeviceState::TSour, SPoll, true, key);
         submitPoll(DeviceState::kTrigBase + DeviceState::TLev, SPoll, true, key);
     }
     submitPoll((ch - 1) * DeviceState::FieldCount + field, SSet, true, key);
@@ -2400,6 +2524,17 @@ void FramePump::onResynced()
         return;
     emit info(QStringLiteral(". pump restart after resync"));
     ++m_gen; // the dropped requests never answer
+    if (m_caps.seqFirst)
+        m_sentSeq = m_seq; // it may have been sent and lost: not asked for as a block again
+    if (!m_capSeen && m_capAsks < 3 && m_client) {
+        m_client->dropPumpWork();
+        askCaps(); // before the setup, which depends on them
+        m_dispGot = 0;
+        m_setupMask = 0;
+        dropRecord();
+        m_setupRetry.start();
+        return;
+    }
     // Drop stale pump queries queued during resync (e.g. from onWatchdog) and re-read
     // sample rate, memory depth and TIM:SCAL? before kicking the next slow frame query.
     if (m_client) {

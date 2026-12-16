@@ -24,7 +24,6 @@ const QChar kMicro(0x00B5);
 
 // V/div steps of the firmware at 1x (VoltageRanges::Values, mV).
 const int kMv[] = {20, 40, 50, 100, 200, 500, 1000, 2000, 2500, 5000, 10000};
-constexpr int kMvCount = int(sizeof kMv / sizeof kMv[0]);
 // CHAN:PROB presets (scope::ProbeAttenuation::Values).
 const int kProbes[] = {1, 10, 20, 50, 100, 200, 500, 1000, 10000};
 constexpr int kProbeCount = int(sizeof kProbes / sizeof kProbes[0]);
@@ -202,6 +201,21 @@ void ControlDock::relabelChannels()
     }
     m_curCh->setText(theme::channelName(m_curChIdx));
     refreshTrig();
+}
+
+void ControlDock::setCaps(const DeviceCaps &caps)
+{
+    m_vdivs = caps.vdivs;
+    m_offsSteps = caps.offsSteps;
+    for (int c = 0; c < 2; ++c) {
+        m_card[c].gnd->setVisible(caps.gnd);
+        m_card[c].bwRow->setVisible(caps.bwl);
+        for (int i = 0; i < kProbeCount; ++i)
+            theme::setItemUsable(m_card[c].prob, i, caps.probes.isEmpty() || caps.probes.contains(kProbes[i]),
+                                 tr("This meter does not have this ratio"));
+    }
+    m_trig.both->setVisible(caps.bothSlopes);
+    setChannels(caps.channels);
 }
 
 void ControlDock::setChannels(int n)
@@ -402,7 +416,7 @@ QWidget *ControlDock::buildCard(int c)
     pr->addWidget(pz);
     v->addLayout(pr);
 
-    // Coupling (AC/DC only: no GND in the firmware).
+    // Coupling (AC/DC; GND if the meter has it).
     auto *cr = new QHBoxLayout;
     cr->setSpacing(0);
     cr->addWidget(rowLabel(tr("Coupling"), card));
@@ -412,6 +426,12 @@ QWidget *ControlDock::buildCard(int c)
     k.dc = seg(QStringLiteral("DC"), card);
     cg->addButton(k.ac);
     cg->addButton(k.dc);
+    k.gnd = seg(QStringLiteral("GND"), card);
+    cg->addButton(k.gnd);
+    k.gnd->setToolTip(tr("Input disconnected, 0 V shown"));
+    k.gnd->setVisible(false);
+    connect(k.gnd, &QPushButton::clicked, this,
+            [this, ch] { emit channelValue(ch, DeviceState::Coup, 2.0); });
     k.ac->setToolTip(tr("AC coupling (blocks DC offset)"));
     k.dc->setToolTip(tr("DC coupling (shows AC and DC)"));
     connect(k.ac, &QPushButton::clicked, this,
@@ -420,6 +440,7 @@ QWidget *ControlDock::buildCard(int c)
             [this, ch] { emit channelValue(ch, DeviceState::Coup, 0.0); });
     cr->addWidget(k.ac, 1);
     cr->addWidget(k.dc, 1);
+    cr->addWidget(k.gnd, 1);
     v->addLayout(cr);
 
     // Probe ratio: the firmware's presets.
@@ -439,6 +460,29 @@ QWidget *ControlDock::buildCard(int c)
     });
     pb->addWidget(k.prob, 1);
     v->addLayout(pb);
+
+    // Bandwidth limit, if the meter has one.
+    k.bwRow = new QWidget(card);
+    auto *br = new QHBoxLayout(k.bwRow);
+    br->setContentsMargins(0, 0, 0, 0);
+    br->setSpacing(0);
+    br->addWidget(rowLabel(tr("BW limit"), k.bwRow));
+    br->addSpacing(5);
+    auto *bg = new QButtonGroup(k.bwRow);
+    k.bwFull = seg(tr("Off"), k.bwRow);
+    k.bw20 = seg(tr("20 MHz"), k.bwRow);
+    bg->addButton(k.bwFull);
+    bg->addButton(k.bw20);
+    chTip(c, k.bwFull, tr("%1 with the full bandwidth"));
+    chTip(c, k.bw20, tr("%1 limited to 20 MHz (less noise)"));
+    connect(k.bwFull, &QPushButton::clicked, this,
+            [this, ch] { emit channelValue(ch, DeviceState::Bwl, 0.0); });
+    connect(k.bw20, &QPushButton::clicked, this,
+            [this, ch] { emit channelValue(ch, DeviceState::Bwl, 1.0); });
+    br->addWidget(k.bwFull, 1);
+    br->addWidget(k.bw20, 1);
+    k.bwRow->setVisible(false);
+    v->addWidget(k.bwRow);
     return card;
 }
 
@@ -502,8 +546,12 @@ QWidget *ControlDock::buildTrigCard()
     }
 
     // Arrows as escapes (ASCII source): up-right / down-right.
-    segRow(tr("Slope"), {&k.rise, &k.fall},
-           {QString(QChar(0x2197)) + tr(" Rising"), QString(QChar(0x2198)) + tr(" Falling")});
+    segRow(tr("Slope"), {&k.rise, &k.fall, &k.both},
+           {QString(QChar(0x2197)) + tr(" Rising"), QString(QChar(0x2198)) + tr(" Falling"), tr("Both")});
+    k.both->setToolTip(tr("Trigger on both edges"));
+    k.both->setVisible(false);
+    connect(k.both, &QPushButton::clicked, this,
+            [this] { emit triggerValue(DeviceState::TSlop, 2.0); });
     k.rise->setToolTip(tr("Trigger on rising edge"));
     k.fall->setToolTip(tr("Trigger on falling edge"));
     connect(k.rise, &QPushButton::clicked, this,
@@ -664,7 +712,8 @@ void ControlDock::refreshTrig()
         k.src[i]->setEnabled(m_online && on && !(i == 1 && m_oneInput));
     }
     const bool slopKnown = t.known & (1 << DeviceState::TSlop);
-    setSegChecked(k.rise, slopKnown && t.rising);
+    setSegChecked(k.rise, slopKnown && t.rising && !t.both);
+    setSegChecked(k.both, slopKnown && t.both);
     setSegChecked(k.fall, slopKnown && !t.rising);
     if ((t.known & (1 << DeviceState::TLev)) && std::isfinite(t.level))
         k.level->setText((t.level >= 0.0 ? QStringLiteral("+") : QString())
@@ -679,13 +728,17 @@ void ControlDock::refreshTrig()
         const QSignalBlocker block(k.type);
         k.type->setCurrentIndex(t.known & (1 << DeviceState::TMode) ? t.mode : -1);
     }
+    // Without an answer the meter has no such setting.
+    k.type->setEnabled(m_online && (t.known & (1 << DeviceState::TMode)));
+    k.nrejOff->setEnabled(m_online && nrKnown);
+    k.nrejOn->setEnabled(m_online && nrKnown);
     setSegChecked(k.nrejOff, nrKnown && !t.nrej);
     setSegChecked(k.nrejOn, nrKnown && t.nrej);
 
     const QString dash = QStringLiteral("--");
     if (sourKnown || slopKnown) {
         const QString src = sourKnown ? theme::channelName(t.source - 1) : dash;
-        const QString slp = slopKnown ? (t.rising ? QStringLiteral("\u2197") : QStringLiteral("\u2198")) : QString();
+        const QString slp = slopKnown ? (t.both ? QStringLiteral("\u2197\u2198") : t.rising ? QStringLiteral("\u2197") : QStringLiteral("\u2198")) : QString();
         m_sumTrig.main->setText(src + (slp.isEmpty() ? QString() : QLatin1Char(' ') + slp));
     } else {
         m_sumTrig.main->setText(dash);
@@ -778,7 +831,11 @@ void ControlDock::refresh(int c)
     }
     const bool coupKnown = cs.known & (1 << DeviceState::Coup);
     setSegChecked(k.ac, coupKnown && cs.ac);
-    setSegChecked(k.dc, coupKnown && !cs.ac);
+    setSegChecked(k.dc, coupKnown && !cs.ac && !cs.gnd);
+    setSegChecked(k.gnd, coupKnown && cs.gnd);
+    const bool bwKnown = cs.known & (1 << DeviceState::Bwl);
+    setSegChecked(k.bwFull, bwKnown && !cs.bwl);
+    setSegChecked(k.bw20, bwKnown && cs.bwl);
     {
         const QSignalBlocker block(k.prob);
         while (k.prob->count() > kProbeCount)
@@ -798,8 +855,9 @@ void ControlDock::refresh(int c)
 
     const bool dispKnown = cs.known & (1 << DeviceState::Disp);
     m_sumCh[c].scale->setText(dispKnown && !cs.disp ? tr("OFF") : k.scale->text());
-    const QString coupStr = coupKnown ? (cs.ac ? QStringLiteral("AC") : QStringLiteral("DC")) : dash;
-    m_sumCh[c].meta->setText(QStringLiteral("%1 \u00B7 %2").arg(coupStr, k.probeLbl->text()));
+    const QString coupStr = coupKnown ? (cs.gnd ? QStringLiteral("GND") : cs.ac ? QStringLiteral("AC") : QStringLiteral("DC")) : dash;
+    m_sumCh[c].meta->setText(QStringLiteral("%1 \u00B7 %2").arg(coupStr, k.probeLbl->text())
+                             + (bwKnown && cs.bwl ? QStringLiteral(" \u00B7 20M") : QString()));
     m_sumCh[c].pos->setText(tr("pos %1").arg(k.pos->text()));
 }
 
@@ -809,17 +867,22 @@ void ControlDock::stepScale(int c, int dir)
     if (!(cs.known & (1 << DeviceState::Scal)) || cs.scal <= 0.0 || cs.prob <= 0.0)
         return;
     const double mv = cs.scal / cs.prob * 1000.0;
+    QList<double> steps = m_vdivs;
+    if (steps.isEmpty())
+        for (int s : kMv)
+            steps << s / 1000.0;
+    const int count = int(steps.size());
     int idx = 0;
     double best = 1e300;
-    for (int i = 0; i < kMvCount; ++i) {
-        const double d = std::abs(std::log(kMv[i] / mv));
+    for (int i = 0; i < count; ++i) {
+        const double d = std::abs(std::log(steps.at(i) * 1000.0 / mv));
         if (d < best) {
             best = d;
             idx = i;
         }
     }
-    idx = qBound(0, idx + dir, kMvCount - 1);
-    const double v = kMv[idx] / 1000.0 * cs.prob;
+    idx = qBound(0, idx + dir, count - 1);
+    const double v = steps.at(idx) * cs.prob;
     if (std::abs(v - cs.scal) < 1e-12)
         return;
     // Optimistic: auto-repeat steps from the new value; the read-back
@@ -836,7 +899,7 @@ void ControlDock::stepPos(int c, double divs)
     ChannelState &cs = m_state.ch[c];
     if (!(cs.known & (1 << DeviceState::Scal)) || cs.scal <= 0.0)
         return;
-    double d = std::round((cs.offs / cs.scal + divs) * 20.0) / 20.0;
+    double d = std::round((cs.offs / cs.scal + divs) * m_offsSteps) / m_offsSteps;
     d = qBound(-4.0, d, 4.0);
     cs.offs = d * cs.scal;
     refresh(c);
@@ -906,13 +969,31 @@ void HorizBar::setOnline(bool online)
 {
     for (QPushButton *b : m_btn)
         b->setEnabled(online);
-    m_rollOff->setEnabled(online);
-    m_rollOn->setEnabled(online);
+    m_online = online;
+    updateRollEnabled();
     if (!online) {
         m_tb->setText(QStringLiteral("--"));
         m_pos->setText(QStringLiteral("--"));
         setRoll(false, false);
     }
+}
+
+void HorizBar::setCaps(const DeviceCaps &caps)
+{
+    const QString tip = tr("Roll mode: at %1 ms/div and slower%2, the trace scrolls in from the right as it is captured, "
+                           "like a chart recorder")
+                            .arg(qRound(caps.rollFrom * 1000.0))
+                            .arg(caps.rollMode ? QString() : tr(", in Auto sweep"));
+    m_rollOff->setToolTip(tip);
+    m_rollOn->setToolTip(tip);
+    m_rollFrom = caps.rollMode ? caps.rollFrom : 0.0;
+    updateRollEnabled();
+}
+
+void HorizBar::updateRollEnabled()
+{
+    m_rollOff->setEnabled(m_online);
+    m_rollOn->setEnabled(m_online && m_scal >= m_rollFrom * (1.0 - 1e-6));
 }
 
 void HorizBar::setRoll(bool known, bool on)
@@ -926,6 +1007,8 @@ void HorizBar::setHoriz(double scal, double pos)
     if (scal <= 0.0)
         return;
     m_tb->setText(fmt::seconds(scal) + tr("/div"));
+    m_scal = scal;
+    updateRollEnabled();
     // TIM:OFFS from TRIG:POS (same knob, meter probe).
     const double offs = (0.5 - pos / 100.0) * 10.0 * scal;
     const QString s = fmt::seconds(offs);

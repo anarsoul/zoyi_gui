@@ -70,7 +70,7 @@ signals:
     void response(qint64 cookie, const QString &cmd, const QString &answer);
     void rawResponse(qint64 cookie, const QString &cmd, const QByteArray &data);
     void traffic(const QString &line); // "-> cmd" / "<- reply" / ". info" / "! problem"
-    void scpiError(const QString &err); // SYST:ERR? code != 0
+    void scpiError(const QString &err, const QString &cmd); // SYST:ERR? code != 0 after the set cmd
     void resynced(); // the link is clean again; requests in flight before it were dropped unanswered
 
 public slots:
@@ -96,8 +96,15 @@ public slots:
                 bool quiet, const QString &coalesceKey = QString(),
                 bool ahead = false);
     void dropQueued(const QString &coalesceKey); // remove same-key queued tasks
+    // A quiet (pump) query answered NAN, or sent a block it marked bad: the meter queued an error for it
+    // (-222 out-of-record range, -230 no data yet). Drain it at once, so it
+    // is logged as a pump note and never blamed on the next user command.
+    void drainAfterQuietNan(const QString &cmd);
     void setPipelineDepth(int depth) { m_depth = qMax(1, depth); }
     int pipelineDepth() const { return m_depth; }
+    // How long the meter may answer nothing after this set (AUT, CAL, CONF, SYST:MODE), 0: no time.
+    // The client waits that long for the next reply, whoever asks for it.
+    static int setWaitMs(const QString &cmd);
     // Extra wait time for slow waveform queries (WAV:FRAM?/VIEW?/ENV?) in RUN at slow timebases.
     void setRecordWaitMs(int ms) { m_recordWaitMs = qBound(0, ms, 255000); }
 
@@ -126,11 +133,13 @@ private:
         QString cmd;
         bool wantsReply = false;
         bool isErrCheck = false;
+        int waitMs = 0;      // the first query after a set the meter takes its time for
         bool isRaw = false;  // reply is a binary block (WAV:DATA?)
         bool quiet = false;  // no traffic echo, no auto SYST:ERR? follow-up
         qint64 cookie = 0;
         QString key;         // coalesce key (empty = never replaced)
         QString drainFor;    // error check after a quiet NAN answer: its cmd
+        QString errFor;      // error check after a set: its cmd
         bool fromUi = false; // UI lane (never pipelined)
         bool closeAfter = false; // commandThenClose, leaveThenClose
         qint64 writeEnd = 0; // m_wireQueued after this task's write
@@ -153,10 +162,6 @@ private:
     void writeFailed();      // a write failed: close once failures last 5 s or the port is gone
     bool writesFailing() const; // 3 failures over 5 s, no bytes moved
     void alive();               // bytes written or read: clears the failures
-    // A quiet (pump) query answered NAN: the meter queued an error for it
-    // (-222 out-of-record range, -230 no data yet). Drain it at once, so it
-    // is logged as a pump note and never blamed on the next user command.
-    void drainAfterQuietNan(const QString &cmd);
     void finishCurrent();
     bool tryReadBlock(); // consume one '#<d><len><data><LF>' for the head task
     void processRx(bool gotBytes);
@@ -237,5 +242,6 @@ private:
     int m_timeoutMs = 1500;
     int m_recordWaitMs = 0;  // added to m_timeoutMs for slow waveform queries in RUN
     int m_errDrain = 0;
+    int m_setWaitMs = 0; // of a set written since the last query
     bool m_autoErrCheck = true;
 };

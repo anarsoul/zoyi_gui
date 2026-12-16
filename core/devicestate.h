@@ -1,8 +1,13 @@
 #pragma once
 
+#include <QList>
 #include <QMetaType>
 #include <QString>
 #include <QStringList>
+#include <cmath>
+
+// Codes per vertical division (measured on the meter, 0.2-5 V/div at 10x).
+constexpr double kCodesPerDiv = 80.0 / 3.0;
 
 // Device state model. The frame pump owns it: a full read at connect,
 // then one poll query per frame gap (round-robin), so knob turns on the
@@ -12,8 +17,10 @@ struct ChannelState {
     bool disp = false;
     double scal = 0.0; // V/div (probe factor included)
     double offs = 0.0; // V (CHAN:OFFS, +-4 div in 1/20 div steps)
-    bool ac = false;   // coupling AC (else DC; the firmware has no GND)
+    bool ac = false;   // coupling AC (else DC, or GND below)
+    bool gnd = false;  // coupling GND (DeviceCaps::gnd)
     double prob = 1.0; // probe factor
+    bool bwl = false;  // 20 MHz bandwidth limit (DeviceCaps::bwl)
     int known = 0;     // bit per Field below: answered at least once
 };
 
@@ -21,6 +28,7 @@ struct ChannelState {
 struct TriggerState {
     int source = 1;      // TRIG:EDGE:SOUR CHAN1|CHAN2
     bool rising = true;  // TRIG:EDGE:SLOP POS|NEG
+    bool both = false;   // TRIG:EDGE:SLOP RFAL (DeviceCaps::bothSlopes)
     double level = 0.0;  // TRIG:EDGE:LEV, V (NAN when the channel is uncalibrated)
     int sweep = 0;       // TRIG:SWE: 0 AUTO, 1 NORM, 2 SING
     bool nrej = false;   // TRIG:EDGE:NREJ 0|1
@@ -44,11 +52,11 @@ struct Telemetry {
 };
 
 struct DeviceState {
-    enum Field { Disp = 0, Scal, Offs, Coup, Prob, FieldCount };
+    enum Field { Disp = 0, Scal, Offs, Coup, Prob, Bwl, FieldCount };
     enum TrigField { TSour = 0, TSlop, TLev, TSwe, TNrej, TMode, TrigFieldCount };
     enum TeleField { YSrat = 0, YMdep, YPerf, YRoll, YFcnt, YFqual, YSwap, YReduce, TeleFieldCount };
-    // Poll index layout: channels 0-9 (ch * FieldCount + field), trigger
-    // 10-15, telemetry 16-23.
+    // Poll index layout: channels 0-11 (ch * FieldCount + field), trigger
+    // 12-17, telemetry 18-25.
     static constexpr int kTrigBase = 2 * FieldCount;
     static constexpr int kTeleBase = kTrigBase + TrigFieldCount;
     static constexpr int kPollCount = kTeleBase + TeleFieldCount;
@@ -68,7 +76,7 @@ struct DeviceCaps {
     QStringList data;   // its DATA= kinds (WAVE, SPEC, BODE, ...)
     QStringList cal;    // its CAL= procedures SYST:CAL starts (ZERO, GAIN, INT)
     int channels = 2;   // its CHAN= scope inputs (1 on the ZT702S)
-    QString gen;        // its GEN=: DAC, SERIAL, or PIN (ZT702S: a logic-level square)
+    QString gen;        // its GEN=: DAC, SERIAL, PIN (a square at a fixed level) or AWG (levels in volts)
     bool spec = false;  // WAV:SPECtrum? (FFT view bins)
     bool bode = false;  // BODE:STATe? / BODE:DATA?
     bool bodeCtl = false; // BODE:ACT / BODE:CONT (sweep started and set up from here)
@@ -77,7 +85,36 @@ struct DeviceCaps {
     bool view = false;  // WAV:VIEW? (min/max preview that releases the lease immediately)
     bool env = false;   // WAV:ENVelope? (whole-record min/max envelope)
     bool meas = false;  // WAV:MEASure? (firmware readouts for decimated windows)
+    // What another scope can do or does differently. The defaults are OpenOSC's, for a SYST:CAP?
+    // without the key.
+    double codesPerDiv = kCodesPerDiv; // CODES=
+    double offsSteps = 20.0; // CHAN:OFFS steps per division: one code with CODES= (1/25 on a Hantek)
+    double scalMin = 10e-9, scalMax = 20.0; // TIMEBASE=, s/div
+    QList<double> vdivs;    // VDIV= at a 1X probe; empty: the meter's own steps
+    QList<double> probes;   // PROBE=; empty: every preset
+    bool gnd = false;       // COUP= has GND
+    bool bwl = false;       // BWL=
+    bool bothSlopes = false; // SLOPE= has RFAL
+    double rollFrom = 0.2;  // ROLL=, s/div
+    bool rollMode = false;  // ROLL=MODE: on by ACQ:ROLL alone, in any sweep; else only in Auto
+    bool remote = false;    // REM=1: SYST:REM gives more frames a second
+    bool trigFixed = false; // TRIGREC=FIXED: the preamble tells where the trigger is, not TRIG:POS
+    bool seqFirst = false;  // DATA=FRAM: WAV:SEQ? answers at once, also when there is no new frame
+    bool keepsLink = false; // DATA=FRAM: one session for every mode, without SYST:PAR
+    bool counter = true;    // MEAS:FCNT? and SYST:PERF?; not with DATA=FRAM
     bool done = false;
+    // The 1-2-5 steps from scalMin to scalMax.
+    QList<double> timebases() const
+    {
+        QList<double> out;
+        for (int e = -9; e <= 3; ++e)
+            for (const double m : {1.0, 2.0, 5.0}) {
+                const double v = m * std::pow(10.0, e);
+                if (v > scalMin * 0.99 && v < scalMax * 1.01)
+                    out << v;
+            }
+        return out;
+    }
     // SYST:CAP? "KEY=value,..." (DATA: kinds separated by ';'); unknown keys are ignored.
     void parseCap(const QString &answer)
     {
@@ -85,6 +122,13 @@ struct DeviceCaps {
         cap = t.contains(QLatin1Char('=')); // a stray line or NAN is not an answer
         if (!cap)
             return;
+        const auto numbers = [](const QString &list) {
+            QList<double> out;
+            for (const QString &v : list.split(QLatin1Char(';')))
+                if (v.toDouble() > 0.0)
+                    out << v.toDouble();
+            return out;
+        };
         for (const QString &field : t.split(QLatin1Char(','))) {
             const int eq = field.indexOf(QLatin1Char('='));
             const QString key = field.left(eq), value = field.mid(eq + 1);
@@ -100,6 +144,35 @@ struct DeviceCaps {
                 channels = value == QLatin1String("1") ? 1 : 2;
             else if (key == QLatin1String("GEN"))
                 gen = value;
+            else if (key == QLatin1String("CODES") && value.toDouble() > 0.0) {
+                codesPerDiv = value.toDouble();
+                offsSteps = qRound(codesPerDiv);
+            } else if (key == QLatin1String("TIMEBASE")) {
+                const double lo = value.section(QLatin1String(".."), 0, 0).toDouble();
+                const double hi = value.section(QLatin1String(".."), 1).toDouble();
+                if (lo > 0.0 && hi > lo) {
+                    scalMin = lo;
+                    scalMax = hi;
+                }
+            } else if (key == QLatin1String("VDIV"))
+                vdivs = numbers(value);
+            else if (key == QLatin1String("PROBE"))
+                probes = numbers(value);
+            else if (key == QLatin1String("COUP"))
+                gnd = value.contains(QLatin1String("GND"));
+            else if (key == QLatin1String("BWL"))
+                bwl = true;
+            else if (key == QLatin1String("SLOPE"))
+                bothSlopes = value.contains(QLatin1String("RFAL"));
+            else if (key == QLatin1String("ROLL")) {
+                rollMode = value.startsWith(QLatin1String("MODE"));
+                const QList<double> from = numbers(value);
+                if (!from.isEmpty())
+                    rollFrom = from.first();
+            } else if (key == QLatin1String("REM"))
+                remote = value == QLatin1String("1");
+            else if (key == QLatin1String("TRIGREC"))
+                trigFixed = value == QLatin1String("FIXED");
         }
         spec = data.contains(QLatin1String("SPEC"));
         bode = data.contains(QLatin1String("BODE"));
@@ -110,6 +183,8 @@ struct DeviceCaps {
             poin = true;
             peak = true;
         }
+        seqFirst = keepsLink = data.contains(QLatin1String("FRAM"));
+        counter = !seqFirst;
         if (data.contains(QLatin1String("ENV")))
             env = true;
         if (data.contains(QLatin1String("MEAS")))

@@ -1,8 +1,10 @@
 #pragma once
 
 #include <QElapsedTimer>
+#include <QDeadlineTimer>
 #include <QMainWindow>
 
+#include "core/devicestate.h"
 #include "core/mcpserver.h"
 
 class QComboBox;
@@ -17,7 +19,6 @@ class FramePump;
 class WaveView;
 class ControlDock;
 class HorizBar;
-struct DeviceCaps;
 
 // Main window: link toolbar (port picker, connect, status chip, IDN),
 // central waveform view (frame pump + plot), and a bottom SCPI console
@@ -61,12 +62,13 @@ private slots:
     void onFailed(const QString &what);
     void onTraffic(const QString &line);
     void onResponse(qint64 cookie, const QString &cmd, const QString &answer);
-    void onScpiError(const QString &err);
+    void onScpiError(const QString &err, const QString &cmd);
     void sendManual();
     void onCaps(const DeviceCaps &caps); // SYST:CAP?: Analysis dock
 
 public:
     Status mcpStatus() const override;
+    int holdRemote(bool hold) override;
     bool mcpSwitchMode(const QString &mode, QString *why) override;
     bool mcpMeasurements(int ch, meas::Result &out, QString *why) const override;
 
@@ -89,11 +91,24 @@ private:
     QPushButton *m_more = nullptr;
     class QAction *m_shotAct = nullptr;
     class QAction *m_remoteAct = nullptr;
+    // DeviceCaps::remote: SYST:REM is on in scope mode, for more frames a second, unless turned off in
+    // the menu (remembered). The action shows that choice, not the meter's state.
+    bool m_remoteWant = true;
+    bool m_remoteOn = false; // as last sent on this link
+    bool m_shotHold = false; // the menu's screenshot is under way
+    int m_remoteHold = 0;    // screenshots under way
+    QTimer *m_shotTimer = nullptr; // the menu's screenshot had no reply
+    QDeadlineTimer m_screenReady;  // the scope's screen has traces again after the remote mode
+    double m_scal = 0.0;           // s/div of the last frame
+    void updateRemote();
+    void endShot();
     class QMenu *m_saveMenu = nullptr;
     class QAction *m_deviceAct = nullptr;
     class QAction *m_calAct = nullptr;
     class CalWizard *m_cal = nullptr; // scope calibration guide
     bool m_calWaited = false;         // quit waited once for its restore
+    DeviceCaps m_caps;                 // SYST:CAP? of this link
+    bool oneSession() const { return m_parallel || m_caps.keepsLink; } // a mode change keeps the USB link
     QString m_capsModel;               // SYST:CAP? MODEL= of this link
     int m_channels = 2;                // SYST:CAP? CHAN= (1 on the ZT702S)
     class QAction *m_autoReAct = nullptr;
@@ -165,7 +180,7 @@ private:
     QLabel *m_statCore = nullptr;
     void setStatusTele(double srat, int mdep, double coreHz, int known);
     void applySwap(bool on); // the meter's Swap CH1/CH2 (DISP:SWAP?)
-    void applyBoard(int channels, const QString &gen); // SYST:CAP? CHAN= and GEN=
+    void applyBoard(const DeviceCaps &caps); // what the pages show and grey out
     QPlainTextEdit *m_console = nullptr;
     QLineEdit *m_input = nullptr;
     WaveView *m_view = nullptr;

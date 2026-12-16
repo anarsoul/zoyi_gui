@@ -74,6 +74,19 @@ void repolish(QWidget *w)
 
 const qint16 kZoyiVid = 0x0483; // STMicro CDC
 const qint16 kZoyiPid = 0x572A;
+// hantek2xx2-fw (Hantek 2C42/2C72/2D42/2D72). Its USB IDs are temporary test ones that other
+// devices use too, so the manufacturer string tells it. Windows reports the driver's maker in its
+// place: there the port is picked by hand once (Show all serial ports).
+bool isHantekPort(const QSerialPortInfo &p)
+{
+    return p.manufacturer() == QLatin1String("hantek2xx2-fw");
+}
+
+bool isZoyiPort(const QSerialPortInfo &p)
+{
+    return p.vendorIdentifier() == kZoyiVid && p.productIdentifier() == kZoyiPid;
+}
+
 const char kWirelessItemData[] = "__wireless__";
 
 } // namespace
@@ -130,11 +143,28 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
     {
         auto *menu = new QMenu(m_more);
         m_shotAct = menu->addAction(tr("Screenshot (Ctrl+P)"), this, [this] {
-            emit wantRequest(1, QStringLiteral("DISP:DATA?"), true);
+            if (m_shotHold)
+                return;
+            m_shotHold = true;
+            const int wait = holdRemote(true);
+            QTimer::singleShot(wait, this, [this] {
+                if (m_online && m_shotHold)
+                    emit wantRequest(1, QStringLiteral("DISP:DATA?"), true);
+            });
+            m_shotTimer->start(wait + 15000);
         });
+        m_shotTimer = new QTimer(this);
+        m_shotTimer->setSingleShot(true);
+        connect(m_shotTimer, &QTimer::timeout, this, &MainWindow::endShot);
         m_remoteAct = menu->addAction(tr("Remote"));
         m_remoteAct->setCheckable(true);
         connect(m_remoteAct, &QAction::triggered, this, [this](bool on) {
+            if (m_caps.remote) {
+                m_remoteWant = on;
+                QSettings().setValue(QStringLiteral("link/remote"), on);
+                updateRemote();
+                return;
+            }
             emit wantSet(QStringLiteral("SYST:REM %1").arg(on ? 1 : 0));
             emit wantRequest(2, QStringLiteral("SYST:REM?"), false);
         });
@@ -170,8 +200,8 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
         m_parAct->setChecked(false);
         m_allPortsAct = menu->addAction(tr("Show all serial ports"));
         m_allPortsAct->setCheckable(true);
-        m_allPortsAct->setToolTip(tr("List every serial port, not only ZOYI meters. The app connects at startup "
-                                     "only to a ZOYI meter or a port named on the command line."));
+        m_allPortsAct->setToolTip(tr("List every serial port, not only known meters. The app connects at startup "
+                                     "only to a known meter or a port named on the command line."));
         m_parAct->setToolTip(tr("SYST:PAR ON (OpenOSC 0.22.10 or later): Scope, DMM and Generator share one "
                                 "session, so a mode change keeps the USB link. Parallel mode belongs to the meter: "
                                 "Disconnect and quit turn off one this app turned on (never one found on), but a "
@@ -590,7 +620,10 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
                 m_pump->setChannelValue(ch, DeviceState::Offs, v);
             });
     connect(m_pump, &FramePump::frame, m_horiz,
-            [this](const WaveFrame &f) { m_horiz->setHoriz(f.scal, f.pos); });
+            [this](const WaveFrame &f) {
+                m_scal = f.scal;
+                m_horiz->setHoriz(f.scal, f.pos);
+            });
 
     // View-is-the-device: the wheel becomes TIM:SCAL, a drag a pan in
     // the record (running), or STAR/STOP re-fetches (stopped); coalesced
@@ -631,6 +664,7 @@ MainWindow::MainWindow(const QString &autoPort, bool verbose, int mcpPort, QWidg
             QSettings().setValue(QStringLiteral("ui/controlsCollapsed"), c);
             syncLeftWidth(c);
         });
+        m_remoteWant = s.value(QStringLiteral("link/remote"), true).toBool();
         m_autoReAct->setChecked(s.value(QStringLiteral("link/reconnect"), true).toBool());
         m_parAct->setChecked(s.value(QStringLiteral("link/parallel"), false).toBool());
         m_allPortsAct->setChecked(s.value(QStringLiteral("link/allPorts"), false).toBool());
@@ -739,7 +773,7 @@ void MainWindow::switchMode(const QString &want)
     if (!m_online || i < 0 || want == m_meterMode)
         return;
     const bool wireless = ScpiClient::isNetworkTarget(m_port);
-    if (m_parallel || wireless) { // one session for all modes: only the screen changes
+    if (oneSession() || wireless) { // one session for all modes: only the screen changes
         statusBar()->showMessage(tr("Switching the meter to %1").arg(m_mode->itemText(i)), 4000);
         m_modeWant = want;
         m_modeWantClock.start();
@@ -758,6 +792,45 @@ void MainWindow::switchMode(const QString &want)
     emit wantModeSwitch(QStringLiteral("SYST:MODE %1").arg(want));
 }
 
+void MainWindow::updateRemote()
+{
+    if (!m_online || !m_caps.remote || m_meterMode.isEmpty())
+        return;
+    {
+        const QSignalBlocker b(m_remoteAct);
+        m_remoteAct->setChecked(m_remoteWant);
+    }
+    // Scope mode only: its message would cover the readings of the multimeter.
+    const bool on = m_remoteWant && m_remoteHold == 0 && m_meterMode == QLatin1String("SCOP");
+    if (on == m_remoteOn)
+        return;
+    m_remoteOn = on;
+    emit wantSet(on ? QStringLiteral("SYST:REM ON") : QStringLiteral("SYST:REM OFF"));
+}
+
+int MainWindow::holdRemote(bool hold)
+{
+    const bool was = m_remoteOn;
+    m_remoteHold = qMax(0, m_remoteHold + (hold ? 1 : -1));
+    updateRemote();
+    if (hold && was) {
+        // A capture and its traces. A capture is up to 31 divisions long; from 100 ms/div on the
+        // scope draws what there is of it four times a second.
+        const int capture = m_scal < 0.1 * (1.0 - 1e-6) ? int(31000.0 * m_scal) : 250;
+        m_screenReady.setRemainingTime(500 + capture);
+    }
+    return hold ? int(m_screenReady.remainingTime()) : 0;
+}
+
+void MainWindow::endShot()
+{
+    if (!m_shotHold)
+        return;
+    m_shotHold = false;
+    m_shotTimer->stop();
+    holdRemote(false);
+}
+
 MainWindow::Status MainWindow::mcpStatus() const
 {
     Status st;
@@ -766,6 +839,7 @@ MainWindow::Status MainWindow::mcpStatus() const
     st.idn = m_idn;
     st.mode = m_meterMode;
     st.parallel = m_parallel;
+    st.keepsLink = m_caps.keepsLink;
     st.reconnect = m_autoReAct->isChecked();
     return st;
 }
@@ -820,7 +894,7 @@ void MainWindow::updateModeTip()
 {
     const bool wireless = ScpiClient::isNetworkTarget(m_port);
     m_mode->setToolTip(wireless     ? tr("Switch meter mode (wireless link stays connected)")
-                       : m_parallel ? tr("Switch meter mode (parallel mode: the USB link stays)")
+                       : oneSession() ? tr("Switch meter mode (the USB link stays)")
                                     : tr("Switch meter mode. The USB connection restarts on a change"));
 }
 
@@ -828,6 +902,8 @@ MainWindow::~MainWindow()
 {
     m_thread->quit();
     m_thread->wait(2000);
+    delete m_mcp; // its pending calls end now, while there is a window they can call back
+    m_mcp = nullptr;
 }
 
 // macOS lists each serial device twice, as cu.X (call-out) and tty.X (dial-in), with the same
@@ -857,7 +933,7 @@ void MainWindow::autoConnect()
             startConnect(m_lastPort);
             return;
         }
-        if (p.vendorIdentifier() == kZoyiVid && p.productIdentifier() == kZoyiPid && !isDialInTwin(p))
+        if ((isZoyiPort(p) || isHantekPort(p)) && !isDialInTwin(p))
             zoyi << p.portName();
     }
     if (!zoyi.contains(m_autoTried))
@@ -890,11 +966,13 @@ void MainWindow::refreshPorts()
         if (!isDialInTwin(p) || p.portName() == m_cliPort)
             ports << p;
     const auto zoyi = [](const QSerialPortInfo &p) {
-        return p.vendorIdentifier() == kZoyiVid && p.productIdentifier() == kZoyiPid;
+        return isZoyiPort(p) || isHantekPort(p);
     };
     for (const auto &p : ports)
         if (zoyi(p)) {
-            m_ports->addItem(QStringLiteral("%1 - ZOYI %2").arg(p.portName(), p.description()), p.portName());
+            m_ports->addItem((isHantekPort(p) ? QStringLiteral("%1 - %2") : QStringLiteral("%1 - ZOYI %2"))
+                                 .arg(p.portName(), p.description()),
+                             p.portName());
             m_ports->setItemData(m_ports->count() - 1, true, Qt::UserRole + 1);
         }
     for (const auto &p : ports)
@@ -907,7 +985,7 @@ void MainWindow::refreshPorts()
         if (ScpiClient::hasBluetoothSupport() || !ScpiClient::isBleTarget(w)) // a build without Bluetooth can't open it
             m_ports->addItem(ScpiClient::formatTargetLabel(w), w);
     if (m_ports->count() == 0)
-        m_ports->addItem(m_allPortsAct->isChecked() ? tr("No serial ports") : tr("No ZOYI meter found"), QString());
+        m_ports->addItem(m_allPortsAct->isChecked() ? tr("No serial ports") : tr("No meter found"), QString());
     m_ports->addItem(tr("Wireless..."), QString::fromLatin1(kWirelessItemData));
     const int idx = (keep.isEmpty() || keep == QLatin1String(kWirelessItemData)) ? -1 : m_ports->findData(keep);
     if (idx >= 0)
@@ -1357,6 +1435,7 @@ void MainWindow::onClosed()
     m_connecting = false;
     m_idn.clear();
     m_capsModel.clear();
+    m_dmm->resetRefused(); // the next meter may have them
     if (m_cal) {
         m_cal->setLink(false, QString());
         m_cal->setCalCaps({});
@@ -1374,6 +1453,9 @@ void MainWindow::onClosed()
     setChipState(QStringLiteral("stop"), tr("OFFLINE"));
     setLinkChip(QStringLiteral("#64748b"), tr("not connected"));
     m_remoteAct->setChecked(false);
+    m_remoteOn = m_shotHold = false; // closing the port ends it
+    m_remoteHold = 0;
+    m_shotTimer->stop();
     const bool onScope = m_stack->currentIndex() == 0;
     for (QPushButton *b : {m_run, m_arm, m_center, m_force, m_autoscale}) {
         b->setEnabled(false);
@@ -1410,7 +1492,7 @@ void MainWindow::onClosed()
     m_horiz->setOnline(false);
     m_meas->setOnline(false);
     applySwap(false);
-    applyBoard(2, QString());
+    applyBoard(DeviceCaps{});
     m_view->resetPan();
     m_view->setTrigger(1, 0.0, false);
     m_statLed->setText(QStringLiteral("<span style=\"color:#64748b\">&#9679;</span>"));
@@ -1431,15 +1513,25 @@ void MainWindow::applySwap(bool on)
 }
 
 // One input (ZT702S): CH1 alone, no swap; CH2, X-Y, Bode and the other shapes greyed out with the reason.
-void MainWindow::applyBoard(int channels, const QString &gen)
+void MainWindow::applyBoard(const DeviceCaps &caps)
 {
-    m_channels = channels;
+    m_caps = caps;
+    const int channels = m_channels = caps.channels;
+    // The guide is written for the ZOYI models.
+    m_calAct->setEnabled(caps.model.isEmpty() || caps.model.startsWith(QLatin1String("ZT")));
+    m_remoteAct->setToolTip(caps.remote ? tr("The scope does not draw the traces on its own screen, which gives more frames "
+                                             "a second, and locks its keys. On in scope mode only")
+                                        : QString());
+    updateRemote();
+    updateModeTip();
     if (channels < 2)
         applySwap(false);
-    m_controls->setChannels(channels);
+    m_controls->setCaps(caps);
+    m_horiz->setCaps(caps);
+    m_view->setCaps(caps);
     m_meas->setChannels(channels);
     m_view->setXyAllowed(channels > 1);
-    m_gen->setGenerator(gen);
+    m_gen->setGenerator(caps.gen, caps.model);
     m_decoder->setChannels(channels);
     m_analysis->setBodeReason(channels < 2 ? tr("Bode needs a sine generator and CH2: the ZT702S has neither") : QString());
 }
@@ -1543,8 +1635,11 @@ void MainWindow::onFailed(const QString &what)
 void MainWindow::onPumpReply(int tag, const QString &text, const QByteArray &raw)
 {
     if (tag == 1) {
+        endShot(); // before the file dialog
         saveScreenshot(raw);
     } else if (tag == 2) {
+        if (m_caps.remote)
+            return; // the action is the choice there
         const QSignalBlocker block(m_remoteAct);
         m_remoteAct->setChecked(text.startsWith(QLatin1Char('1')));
     } else if (tag == 3) {
@@ -1652,7 +1747,7 @@ void MainWindow::onPumpReply(int tag, const QString &text, const QByteArray &raw
 void MainWindow::onCaps(const DeviceCaps &caps)
 {
     if (caps.cap)
-        applyBoard(caps.channels, caps.gen);
+        applyBoard(caps);
     m_analysis->setAvailable(caps.spec, caps.bode, caps.bodeCtl);
     const auto has = [&caps](const char *kind) { return caps.data.contains(QLatin1String(kind)); };
     m_menus->setAvailable(has("CONT"), has("MENU"), has("LOOKS"), m_channels);
@@ -1665,7 +1760,8 @@ void MainWindow::onCaps(const DeviceCaps &caps)
         m_cal->setCalCaps(caps.cal);
     if (caps.cap && caps.model + caps.fw != m_capsShown) {
         m_capsShown = caps.model + caps.fw;
-        statusBar()->showMessage(tr("%1, OpenOSC %2").arg(caps.model, caps.fw), 6000);
+        const QString firmware = m_idn.isEmpty() ? QStringLiteral("OpenOSC") : m_idn.section(QLatin1Char(','), 0, 0);
+        statusBar()->showMessage(tr("%1, %2 %3").arg(caps.model, firmware, caps.fw), 6000);
     }
     updateAnalysis();
 }
@@ -1718,6 +1814,7 @@ void MainWindow::setMeterMode(const QString &mode)
     m_gen->setActive(mode == QLatin1String("GEN"));
     m_stack->setCurrentIndex(scope ? 0 : mode == QLatin1String("DMM") ? 1 : 2);
     updateAnalysis();
+    updateRemote();
     if (m_menus)
         m_menus->refresh(); // rows come and go with the mode
     if (scope) {
@@ -1771,7 +1868,7 @@ void MainWindow::saveCsv(bool whole)
             || std::abs(b.xorig - a.xorig) > 1e-12)
             shared = false;
     }
-    out << "# ZOYI " << (whole ? "whole record" : "shown frame") << ", "
+    out << (m_idn.startsWith(QLatin1String("hantek")) ? "# Hantek " : "# ZOYI ") << (whole ? "whole record" : "shown frame") << ", "
         << QDateTime::currentDateTime().toString(Qt::ISODate) << ", timebase "
         << QString::number(f.scal, 'g', 6) << " s/div, seq " << f.seq << '\n';
     QStringList head;
@@ -1922,9 +2019,12 @@ void MainWindow::onResponse(qint64 cookie, const QString &cmd, const QString &an
     }
 }
 
-void MainWindow::onScpiError(const QString &err)
+// Already visible in the console as "! SYST:ERR ...". A multimeter function or reading that the
+// meter does not know (-113) is greyed out.
+void MainWindow::onScpiError(const QString &err, const QString &cmd)
 {
-    Q_UNUSED(err); // already visible in the console as "! SYST:ERR ..."
+    if (err.startsWith(QLatin1String("-113,")))
+        m_dmm->refuse(cmd);
 }
 
 void MainWindow::sendManual()

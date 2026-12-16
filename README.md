@@ -62,7 +62,10 @@ trigger point.
   It has one input and a square-wave generator at a fixed logic level. The app keeps one layout
   for every model: what the ZT702S lacks (the CH2 controls, XY, Bode, the other generator shapes,
   two-line decoders) stays on screen greyed out, and its tooltip says why.
-- USB data needs the meter's high-speed clock profile. If the app connects but
+- Or a Hantek 2C42, 2C72, 2D42 or 2D72 with the open firmware
+  [hantek2xx2-fw](https://github.com/anarsoul/hantek2xx2-fw), a version that has `SYST:CAP?`.
+  See [Hantek 2xx2](#hantek-2xx2) below.
+- On the ZOYI meters, USB data needs the meter's high-speed clock profile. If the app connects but
   sees no data, check the clock setting on the meter.
 
 ## Download
@@ -120,6 +123,23 @@ You can also pass the port or wireless target on the command line to connect str
     zoyi_gui ws://openosc.local:5026/scpi     (Wi-Fi WebSocket, low-latency STA)
     zoyi_gui tcp://192.168.4.1:5025           (Wi-Fi raw TCP or BLE bridge)
     zoyi_gui ble://OpenOSC-1A2B3C             (Bluetooth LE direct, by name or address)
+
+### Hantek 2xx2
+
+The app recognizes [hantek2xx2-fw](https://github.com/anarsoul/hantek2xx2-fw) by its USB
+manufacturer string and connects by itself, as to a ZOYI meter. On Windows that string is not
+available: turn on **... → Show all serial ports** and pick the port once. Nothing has to be
+turned on at the scope, and a mode change keeps the USB link.
+
+In scope mode the app turns on the meter's remote mode (`SYST:REM`): the meter then shows
+"Remote control is active." in place of the traces and locks its keys, and gives more frames a
+second. **... → Remote** turns that off; the choice is remembered. Disconnecting ends it.
+
+The time bases go from 5 ns/div to 500 s/div, and GND coupling, the 20 MHz bandwidth limit of each
+channel and the trigger on both edges are there. What the firmware does not have is greyed out: the
+other trigger types, noise rejection, the calibration guide, FFT and Bode, and the manual ranges and
+the temperature of the multimeter. The generator page shows the test signal of a 2C42 or 2C72
+(frequency and duty cycle) or the generator of a 2D42 or 2D72.
 
 ### Wireless Module (Wi-Fi and Bluetooth LE)
 

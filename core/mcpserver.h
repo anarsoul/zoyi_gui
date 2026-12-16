@@ -29,12 +29,16 @@ public:
         bool online = false;
         QString port, idn;
         QString mode; // SCOP, DMM, GEN or empty
-        bool parallel = false; // SYST:PAR ON: one session for every mode
+        bool parallel = false; // one session for every mode (SYST:PAR ON)
+        bool keepsLink = false; // a mode change keeps the USB link also without SYST:PAR
         bool reconnect = false; // auto reconnect on (a mode switch without SYST:PAR needs it)
     };
     virtual Status mcpStatus() const = 0;
     // SCOP, DMM or GEN; false with a reason when it cannot start.
     virtual bool mcpSwitchMode(const QString &mode, QString *why) = 0;
+    // Before a picture of the screen (true) and after it (false): a Hantek draws no traces in its
+    // remote mode. Returns the ms to wait for the screen.
+    virtual int holdRemote(bool hold) = 0;
     // The readouts the bottom bar shows for channel 0/1; false with a reason when there are none.
     virtual bool mcpMeasurements(int ch, meas::Result &out, QString *why) const = 0;
 };

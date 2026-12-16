@@ -32,6 +32,7 @@ public slots:
     void setCollapsed(bool collapsed);
     void setCursorReadout(int mode, double tA, double tB, double vA, double vB, int ch);
     void relabelChannels(); // theme::setChannelsSwapped: names, colors and card order
+    void setCaps(const DeviceCaps &caps); // inputs, V/div and probe steps, GND, bandwidth limit, both slopes
     void setChannels(int n); // SYST:CAP? CHAN=: with one input (ZT702S) the CH2 controls are greyed out
 
 signals:
@@ -53,6 +54,7 @@ private:
         QHBoxLayout *srcRow = nullptr;
         QPushButton *src[2] = {nullptr, nullptr};
         QPushButton *rise = nullptr, *fall = nullptr;
+        QPushButton *both = nullptr; // DeviceCaps::bothSlopes
         QLabel *level = nullptr;
         QPushButton *swe[3] = {nullptr, nullptr, nullptr};
         QPushButton *nrejOff = nullptr, *nrejOn = nullptr;
@@ -67,6 +69,8 @@ private:
     QPushButton *m_curLevel = nullptr;
     QPushButton *m_curCh = nullptr;
     bool m_oneInput = false; // ZT702S: CH2 greyed out
+    QList<double> m_vdivs; // DeviceCaps::vdivs
+    double m_offsSteps = 20.0; // DeviceCaps::offsSteps
     int m_curChIdx = 0; // physical input the level cursors read
     QLabel *m_curReadout = nullptr;
     bool m_online = false;
@@ -79,6 +83,9 @@ private:
         QLabel *scale = nullptr;
         QLabel *pos = nullptr;
         QPushButton *ac = nullptr, *dc = nullptr;
+        QPushButton *gnd = nullptr; // DeviceCaps::gnd
+        QWidget *bwRow = nullptr;   // DeviceCaps::bwl
+        QPushButton *bwFull = nullptr, *bw20 = nullptr;
         QComboBox *prob = nullptr; // presets, plus the meter's ratio when it is none
     };
     QWidget *buildCard(int c);
@@ -136,6 +143,7 @@ public slots:
     void setHoriz(double scal, double pos); // s/div, TRIG:POS %
     void setOnline(bool online);
     void setRoll(bool known, bool on);      // ACQ:ROLL read-back
+    void setCaps(const DeviceCaps &caps);   // when the roll mode is on, for the tooltip
 
 signals:
     void timebaseStep(int dir); // +1 slower (zoom out), -1 faster
@@ -146,6 +154,10 @@ private:
     QLabel *m_pos = nullptr;
     QPushButton *m_btn[2] = {nullptr, nullptr};
     QPushButton *m_rollOff = nullptr, *m_rollOn = nullptr;
+    bool m_online = false;
+    double m_scal = 0.0;
+    double m_rollFrom = 0.0; // ROLL=MODE: ACQ:ROLL ON at a faster time base is refused (-221)
+    void updateRollEnabled();
 };
 
 namespace fmt {

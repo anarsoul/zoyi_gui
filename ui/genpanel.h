@@ -21,11 +21,12 @@ public:
     explicit GenPanel(QWidget *parent = nullptr);
 
     static constexpr int kTagFirst = 40;
-    static constexpr int kTagLast = 49;
+    static constexpr int kTagLast = 59;
 
     void setActive(bool on);
-    // SYST:CAP? GEN=: PIN (ZT702S) is a square at a fixed logic level, without the DAC level rows.
-    void setGenerator(const QString &gen);
+    // SYST:CAP? GEN=: PIN is a square at a fixed level, without the DAC level rows.
+    // AWG: volts, ramp symmetry and the trapezoid in place of the DAC rows.
+    void setGenerator(const QString &gen, const QString &model = QString());
     void onReply(int tag, const QString &text);
 
 signals:
@@ -33,13 +34,23 @@ signals:
     void wantSet(const QString &cmd);
 
 private:
-    enum Tag { TFunc = 40, TFreq, TDuty, TProf, TLow, THigh, TDrive, TPath, TOut, TStart };
+    enum Tag { TFunc = 40, TFreq, TDuty, TProf, TLow, THigh, TDrive, TPath, TOut, TStart,
+               TAmpl, TOffs, TSymm, TRise, TTop, TFall };
     void readAll();
+    void updateFreqRange();
     void set(const QString &cmd);
 
     bool m_active = false;
     bool m_outOn = false;
     bool m_pin = false;
+    bool m_awg = false;
+    double m_pinMax = 10e6; // GEN=PIN: 5 MHz on the ZT702S
+    struct AwgRow {
+        int tag;
+        const char *cmd;
+        QDoubleSpinBox *box;
+    };
+    QList<AwgRow> m_awgRows;
     QFormLayout *m_form = nullptr;
     QComboBox *m_shape = nullptr;
     QDoubleSpinBox *m_freq = nullptr;
