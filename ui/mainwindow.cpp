@@ -830,6 +830,18 @@ MainWindow::~MainWindow()
     m_thread->wait(2000);
 }
 
+// macOS lists each serial device twice, as cu.X (call-out) and tty.X (dial-in), with the same
+// USB ids. The tty.X twin would make one meter count as two.
+static bool isDialInTwin(const QSerialPortInfo &p)
+{
+#ifdef Q_OS_MACOS
+    return p.portName().startsWith(QLatin1String("tty."));
+#else
+    Q_UNUSED(p);
+    return false;
+#endif
+}
+
 void MainWindow::autoConnect()
 {
     if (m_online || m_connecting || m_userClose || !m_autoReAct->isChecked()) {
@@ -845,7 +857,7 @@ void MainWindow::autoConnect()
             startConnect(m_lastPort);
             return;
         }
-        if (p.vendorIdentifier() == kZoyiVid && p.productIdentifier() == kZoyiPid)
+        if (p.vendorIdentifier() == kZoyiVid && p.productIdentifier() == kZoyiPid && !isDialInTwin(p))
             zoyi << p.portName();
     }
     if (!zoyi.contains(m_autoTried))
@@ -873,7 +885,10 @@ void MainWindow::refreshPorts()
     const QString keep = m_ports->currentData().toString();
     m_ports->clear();
     // ZOYI meters first; other ports only with Show all serial ports (or named on the command line).
-    const auto ports = QSerialPortInfo::availablePorts();
+    QList<QSerialPortInfo> ports;
+    for (const auto &p : QSerialPortInfo::availablePorts())
+        if (!isDialInTwin(p) || p.portName() == m_cliPort)
+            ports << p;
     const auto zoyi = [](const QSerialPortInfo &p) {
         return p.vendorIdentifier() == kZoyiVid && p.productIdentifier() == kZoyiPid;
     };
