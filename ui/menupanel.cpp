@@ -3,12 +3,14 @@
 #include "wheelguard.h"
 
 #include <QComboBox>
+#include <QEvent>
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSignalBlocker>
 #include <QSpinBox>
 #include <QTimer>
@@ -16,6 +18,7 @@
 
 namespace {
 
+constexpr int kFieldWidth = 72; // a field may shrink to this, so that the panel fits beside the plot
 constexpr int kBusyMs = 10000; // a read lost to a timeout or resync frees its tag after this
 
 QStringList numbered(const QString &prefix, int count)
@@ -179,6 +182,15 @@ QString MenuPanel::command(const QString &name) const
     return m_menus[m_shown].prefix + QLatin1Char(' ') + name;
 }
 
+// The list does not scroll sideways: the panel stays as wide as its rows and the scroll bar need.
+bool MenuPanel::eventFilter(QObject *o, QEvent *e)
+{
+    if (o == m_form && e->type() == QEvent::LayoutRequest)
+        m_scroll->setMinimumWidth(m_layout->minimumSize().width() + m_scroll->verticalScrollBar()->sizeHint().width()
+                                  + 2 * m_scroll->frameWidth());
+    return QWidget::eventFilter(o, e);
+}
+
 void MenuPanel::build()
 {
     ++m_epoch;
@@ -188,6 +200,7 @@ void MenuPanel::build()
     m_form = new QWidget;
     m_layout = new QFormLayout(m_form);
     m_layout->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    m_form->installEventFilter(this);
     m_scroll->setWidget(m_form);
     if (m_shown < 0)
         return;
@@ -201,9 +214,10 @@ void MenuPanel::build()
     }
     if (menu.prefix.isEmpty()) { // ANAL:ACT: buttons, nothing to read
         for (int i = 0; i < m_rows.size(); ++i) {
-            auto *b = new QPushButton(pretty(m_rows[i].name), m_form);
+            auto *b = new QPushButton(tr("Run"), m_form);
             const QString name = m_rows[i].name;
             connect(b, &QPushButton::clicked, this, [this, name] { emit wantSet(QStringLiteral("ANAL:ACT ") + name); });
+            b->setMinimumWidth(kFieldWidth);
             m_rows[i].kind = Kind::Action;
             m_rows[i].editor = b;
             m_layout->addRow(m_rows[i].label, b);
@@ -368,7 +382,7 @@ void MenuPanel::showRow(int row)
     case Kind::Action: {
         auto *b = qobject_cast<QPushButton *>(old);
         if (!b) {
-            b = new QPushButton(pretty(r.name), m_form);
+            b = new QPushButton(tr("Run"), m_form);
             connect(b, &QPushButton::clicked, this, [this, row] { change(row, QString()); });
         }
         editor = b;
@@ -378,6 +392,7 @@ void MenuPanel::showRow(int row)
         auto *l = qobject_cast<QLabel *>(old);
         if (!l)
             l = new QLabel(m_form);
+        l->setWordWrap(true);
         l->setText(r.options.value(0));
         editor = l;
         break;
@@ -387,6 +402,7 @@ void MenuPanel::showRow(int row)
         break;
     }
     if (editor != old && editor) {
+        editor->setMinimumWidth(kFieldWidth);
         m_layout->removeRow(at); // deletes the old field and its label
         r.label = new QLabel(pretty(r.name), m_form);
         r.label->setToolTip(command(r.name));

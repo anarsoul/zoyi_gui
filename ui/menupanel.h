@@ -34,6 +34,9 @@ signals:
     void wantRequest(int tag, const QString &cmd, bool raw, const QString &key); // FramePump::requestLatest
     void wantSet(const QString &cmd);                                             // FramePump::sendCommand
 
+protected:
+    bool eventFilter(QObject *o, QEvent *e) override;
+
 private:
     struct Menu {
         QString title, prefix; // prefix "DISP:CONT"; empty: Analyze actions (ANAL:ACT)
