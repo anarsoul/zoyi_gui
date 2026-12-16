@@ -188,8 +188,9 @@ void GenPanel::setActive(bool on)
         readAll();
 }
 
-void GenPanel::setGenerator(const QString &gen)
+void GenPanel::setGenerator(const QString &gen, const QString &model)
 {
+    m_pinMax = model.startsWith(QLatin1String("ZT")) ? 5e6 : 10e6;
     m_pin = gen == QLatin1String("PIN");
     m_awg = gen == QLatin1String("AWG");
     const QStringList served = m_pin ? QStringList{QStringLiteral("SQU")}
@@ -220,7 +221,7 @@ void GenPanel::setGenerator(const QString &gen)
 // ZT702S has; a Hantek refuses it (-222).
 void GenPanel::updateFreqRange()
 {
-    double hi = 10e6;
+    double hi = m_pin ? m_pinMax : 10e6;
     if (m_awg) {
         const QString shape = QString::fromLatin1(kShapes[qBound(0, m_shape->currentIndex(), kShapeCount - 1)]);
         hi = shape == QLatin1String("SIN") ? 25e6 : shape == QLatin1String("RAMP") ? 1e6

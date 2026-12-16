@@ -160,6 +160,7 @@ void FramePump::start()
     m_sour = 0;
     m_seq = -1;
     m_shownSeq = m_sentSeq = -1;
+    m_zeroFrames = 0;
     m_reread = false;
     m_newSeqClock.invalidate();
     m_preCache[0].clear();
@@ -1202,8 +1203,14 @@ bool FramePump::parseBlock(const QByteArray &data, int &seq, ChannelFrame (&out)
         ChannelFrame &cf = out[idx];
         const char *src = data.constData() + pos;
         // seqFirst: the second channel is zero bytes when the capture was gone before it was sent
-        // (a key changed a setting, or the host was slow). The meter queues -230 for it.
-        if (m_caps.seqFirst && k == 1 && std::all_of(src, src + need, [](char b) { return b == 0; })) {
+        // (a key changed a setting, or the host was slow). The meter queues -230 for it. A signal below
+        // the screen gives zero bytes too: after kZeroDrops such frames in a row they are taken as real.
+        constexpr int kZeroDrops = 2;
+        const bool zeros = m_caps.seqFirst && k == 1 && std::all_of(src, src + need, [](char b) { return b == 0; });
+        if (k == 1 && !zeros)
+            m_zeroFrames = 0;
+        if (zeros && m_zeroFrames < kZeroDrops) {
+            ++m_zeroFrames;
             if (err)
                 *err = QStringLiteral(". WAV:FRAM? lost the second channel: frame dropped");
             m_client->drainAfterQuietNan(QStringLiteral("WAV:FRAM?"));

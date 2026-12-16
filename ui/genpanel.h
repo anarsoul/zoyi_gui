@@ -26,7 +26,7 @@ public:
     void setActive(bool on);
     // SYST:CAP? GEN=: PIN is a square at a fixed level, without the DAC level rows.
     // AWG: volts, ramp symmetry and the trapezoid in place of the DAC rows.
-    void setGenerator(const QString &gen);
+    void setGenerator(const QString &gen, const QString &model = QString());
     void onReply(int tag, const QString &text);
 
 signals:
@@ -44,6 +44,7 @@ private:
     bool m_outOn = false;
     bool m_pin = false;
     bool m_awg = false;
+    double m_pinMax = 10e6; // GEN=PIN: 5 MHz on the ZT702S
     struct AwgRow {
         int tag;
         const char *cmd;
