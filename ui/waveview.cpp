@@ -32,6 +32,20 @@
 
 namespace {
 
+// Draws src of img (device pixel ratio 1) with its top left at device pixel pos of the painter's
+// deviceTransform (scale and translation only). A pixel copy: under a scaled transform Qt
+// resamples the image even at 1:1, about 5 ms more for the plot at 4K and 150 %.
+void drawDevicePixels(QPainter &p, QPoint pos, const QImage &img, const QRect &src)
+{
+    const QTransform dt = p.deviceTransform();
+    if (dt.m11() <= 0.0 || dt.m22() <= 0.0)
+        return;
+    p.save();
+    p.setWorldTransform(QTransform::fromScale(1.0 / dt.m11(), 1.0 / dt.m22()), true);
+    p.drawImage(QPointF(pos.x() - dt.dx(), pos.y() - dt.dy()), img, src);
+    p.restore();
+}
+
 // Plot margins: left CH1/CH2 markers, right trigger marker + voltage,
 // top time scale + trigger T triangle.
 constexpr int kLeft = 26, kRight = 58, kTop = 30, kBottom = 14;
@@ -858,6 +872,16 @@ void WaveView::onRenderTick()
 
 void WaveView::renderLive(bool fresh)
 {
+    if (!m_persist) {
+        // No ghosts: paintEvent draws the traces from m_traceImg, of the plot only. Two layers
+        // of the widget's size cost two clears and two blends a frame (about 10 ms at 4K).
+        m_phosphor = QPixmap();
+        m_live = QPixmap();
+        m_ghostsLeft = false;
+        m_traceDirty = true;
+        return;
+    }
+    m_traceImg = QImage();
     if (!ensurePhosphor())
         return;
     // The live layer still shows the previous frame drawn with the saved
@@ -1263,6 +1287,49 @@ void WaveView::drawTraces(QPainter &p, const Grid &g)
     p.restore();
 }
 
+void WaveView::paintTraces(QPainter &p, const Grid &g)
+{
+    // The cache covers the plot in the device pixels of this painter (its deviceTransform has
+    // the widget's place in the window), so the copy below is pixel for pixel at any scale.
+    const QTransform dt = p.deviceTransform();
+    const QPointF tl = dt.map(QPointF(g.x, g.y)), br = dt.map(QPointF(g.x + g.w, g.y + g.h));
+    const QPoint o(int(std::floor(tl.x())), int(std::floor(tl.y())));
+    const QSize size(int(std::ceil(br.x())) - o.x(), int(std::ceil(br.y())) - o.y());
+    if (size.width() <= 0 || size.height() <= 0 || dt.m11() <= 0.0 || dt.m22() <= 0.0)
+        return;
+    const QTransform toCache(dt.m11(), 0.0, 0.0, dt.m22(), dt.dx() - o.x(), dt.dy() - o.y());
+    if (m_traceImg.size() != size) {
+        m_traceImg = QImage(size, QImage::Format_ARGB32_Premultiplied);
+        m_traceImg.fill(Qt::transparent);
+        m_traceY0 = m_traceY1 = 0;
+        m_traceDirty = true;
+    }
+    if (m_traceDirty || m_traceXf != toCache) {
+        QElapsedTimer drawClock;
+        drawClock.start();
+        if (m_traceY1 > m_traceY0)
+            std::memset(m_traceImg.bits() + m_traceY0 * m_traceImg.bytesPerLine(), 0,
+                        size_t(m_traceY1 - m_traceY0) * m_traceImg.bytesPerLine());
+        m_traceY0 = 0;
+        m_traceY1 = size.height();
+        // At the device's pixel ratio (drawTraces reads it from the device), shifted onto the
+        // device's pixel grid.
+        m_traceImg.setDevicePixelRatio(dt.m11());
+        QPainter cp(&m_traceImg);
+        cp.setWorldTransform(QTransform::fromTranslate(toCache.dx() / dt.m11(), toCache.dy() / dt.m22()));
+        drawTraces(cp, g);
+        cp.end();
+        m_traceImg.setDevicePixelRatio(1.0);
+        m_traceXf = toCache;
+        m_traceDirty = false;
+        m_lastDrawMs = drawClock.nsecsElapsed() / 1e6;
+    }
+    if (m_traceY1 <= m_traceY0)
+        return;
+    drawDevicePixels(p, o + QPoint(0, m_traceY0), m_traceImg,
+                     QRect(0, m_traceY0, size.width(), m_traceY1 - m_traceY0));
+}
+
 void WaveView::paintEvent(QPaintEvent *event)
 {
     Q_UNUSED(event);
@@ -1318,10 +1385,22 @@ void WaveView::paintEvent(QPaintEvent *event)
     // Traces come from the persistence layer (see class comment): crisp
     // antialiased curves with a 60-fps-wall-clock intensity ghost.
     // Everything else on screen is a non-accumulating overlay.
-    if (!m_phosphor.isNull())
-        p.drawPixmap(0, 0, m_phosphor);
-    if (!m_live.isNull())
-        p.drawPixmap(0, 0, m_live);
+    if (m_persist) {
+        if (!m_phosphor.isNull())
+            p.drawPixmap(0, 0, m_phosphor);
+        if (!m_live.isNull())
+            p.drawPixmap(0, 0, m_live);
+    } else if (m_xy && m_xyAllowed) {
+        // No persistence, XY: drawn here (its message needs the widget's fonts).
+        QElapsedTimer drawClock;
+        drawClock.start();
+        p.save();
+        drawXY(p, g);
+        p.restore();
+        m_lastDrawMs = drawClock.nsecsElapsed() / 1e6;
+    } else {
+        paintTraces(p, g); // no persistence: no layers (see renderLive)
+    }
     drawDecode(p, g);
 
     QFont tagFont(theme::monoFamily());
