@@ -1,10 +1,15 @@
-# ZOYI ZT702S / ZT703S / ZT706S desktop app
+# ZOYI ZT702S / ZT703S / ZT706S and Hantek 2xx2 desktop app
 
 A desktop front end for the ZOYI ZT703S and ZT706S scopemeters running
 [OpenOSC](https://github.com/bve/OpenOSC) firmware, and for the ZT702S running its
 [OpenOSC port](https://github.com/bve/OpenOSC-ZT702S). It talks to the meter over
 USB using OpenOSC's SCPI commands and gives you a big, live oscilloscope view
 on your computer, plus panels for the multimeter and the signal generator.
+
+It also works, as an experimental feature, with the Hantek 2C42, 2C72, 2D42 and
+2D72 (2xx2 for short) running the open firmware
+[hantek2xx2-fw](https://github.com/anarsoul/hantek2xx2-fw), which speaks the same
+SCPI dialect. See [Hantek 2xx2](#hantek-2xx2).
 
 It runs on Windows, macOS and Linux.
 
@@ -62,7 +67,7 @@ trigger point.
   It has one input and a square-wave generator at a fixed logic level. The app keeps one layout
   for every model: what the ZT702S lacks (the CH2 controls, XY, Bode, the other generator shapes,
   two-line decoders) stays on screen greyed out, and its tooltip says why.
-- Or a Hantek 2C42, 2C72, 2D42 or 2D72 with the open firmware
+- Or, experimentally, a Hantek 2C42, 2C72, 2D42 or 2D72 with the open firmware
   [hantek2xx2-fw](https://github.com/anarsoul/hantek2xx2-fw), a version that has `SYST:CAP?`.
   See [Hantek 2xx2](#hantek-2xx2) below.
 - On the ZOYI meters, USB data needs the meter's high-speed clock profile. If the app connects but
@@ -109,10 +114,11 @@ from the toolbar (it shows up as a COM port on Windows, `/dev/cu.usbmodem...`
 on macOS and `/dev/ttyACM...` on Linux). With Auto-reconnect on, the app finds
 the meter again after a mode change or an unplug.
 
-The port list shows only ZOYI meters. To pick another port (an unusual
-adapter or a meter the app doesn't recognise), turn on **... → Show all serial
-ports**. With Auto-reconnect on, the app connects by itself when exactly one
-ZOYI meter is plugged in (at startup or later); with several, pick one. It
+The port list shows only ZOYI meters and Hantek 2xx2 scopes with hantek2xx2-fw
+(not on Windows, see below). To pick another port (an unusual adapter or a meter
+the app doesn't recognise), turn on **... → Show all serial ports**. With
+Auto-reconnect on, the app connects by itself when exactly one such meter is
+plugged in (at startup or later); with several, pick one. It
 never opens another device's serial port on its own, only a port named on
 the command line.
 
@@ -125,6 +131,10 @@ You can also pass the port or wireless target on the command line to connect str
     zoyi_gui ble://OpenOSC-1A2B3C             (Bluetooth LE direct, by name or address)
 
 ### Hantek 2xx2
+
+Support for the Hantek 2C42, 2C72, 2D42 and 2D72 is experimental: it is new, has seen less
+testing than the ZOYI meters, and may change along with the firmware. Please report problems in
+the [hantek2xx2-fw issues](https://github.com/anarsoul/hantek2xx2-fw/issues).
 
 The app recognizes [hantek2xx2-fw](https://github.com/anarsoul/hantek2xx2-fw) by its USB
 manufacturer string and connects by itself, as to a ZOYI meter. On Windows that string is not
