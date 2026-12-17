@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QElapsedTimer>
+#include <QImage>
 #include <QPixmap>
 #include <QPoint>
 #include <QTimer>
@@ -222,6 +223,7 @@ private:
     void paintTraces(QPainter &p, const Grid &g); // no persistence: from m_traceImg, redrawn when stale
     QPixmap m_phosphor;       // ghosts of PREVIOUS frames only, decaying
     QPixmap m_live;           // the newest frame, always full brightness
+    QImage m_spanImg;         // drawTraces' bands (SpanLayer), transparent between frames
     bool m_liveDirty = false; // view/size/mode changed: redraw m_live
     qreal m_phosDpr = 0.0;    // devicePixelRatio the layer was created with
     QTimer m_render;          // ~60 Hz render tick
