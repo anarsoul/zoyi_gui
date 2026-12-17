@@ -153,6 +153,8 @@ WaveView::WaveView(QWidget *parent)
 {
     setMouseTracking(true);
     setCursor(Qt::CrossCursor);
+    // paintEvent fills every pixel: no background fill by Qt before it (a pass over 8 M pixels at 4K).
+    setAttribute(Qt::WA_OpaquePaintEvent);
 
     // Trace rendering: sin(x)/x reconstruction by default (what the scope
     // itself shows), plain polyline as an option; phosphor-style intensity
